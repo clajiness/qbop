@@ -1,3 +1,5 @@
+require_relative 'integration_error'
+
 module Service
   # Qbit is a class responsible for interacting with the qBittorrent Web API.
   class Qbit
@@ -6,6 +8,8 @@ module Service
     def initialize(config)
       @config = config
       @conn = faraday_conn(config)
+    rescue StandardError => e
+      raise IntegrationError.safe("qBittorrent configuration failed: #{IntegrationError.describe(e)}"), cause: nil
     end
 
     def qbt_auth_login # rubocop:disable Metrics/MethodLength
@@ -20,7 +24,11 @@ module Service
         )
       end
 
-      response['set-cookie'].split(';')[0]
+      IntegrationError.check_status!(response, 'qBittorrent login')
+      cookie = response['set-cookie']
+      return cookie.split(';')[0] if cookie
+
+      raise IntegrationError.safe('qBittorrent login failed: no session cookie returned, check credentials')
     end
 
     def qbt_app_preferences
@@ -30,7 +38,7 @@ module Service
         authenticate(req, @auth_headers)
       end
 
-      JSON.parse(response.body)['listen_port']
+      IntegrationError.json_object(response, 'qBittorrent preferences read')['listen_port']
     end
 
     def qbt_app_set_preferences(forwarded_port)

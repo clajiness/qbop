@@ -316,6 +316,28 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
       end
     end
 
+    it 'preserves blank addresses and never echoes opaque paths or malformed inputs' do
+      helpers = described_class.new
+      [nil, '', '  '].each { |blank| expect(helpers.redact_url_credentials(blank)).to eq(blank) }
+      expect(helpers.redact_url_credentials('http://192.0.2.1:8080/proxy/control/'))
+        .to eq('http://192.0.2.1:8080/proxy/control/')
+      expect(helpers.redact_url_credentials('http://host/api/token%3Dprivate-secret'))
+        .to eq('http://host/[redacted]')
+      expect(helpers.redact_url_credentials("https://private-\xFF")).to eq('[invalid URL]')
+    end
+
+    it 'accepts internal DNS names and IP literals but rejects ambiguous host and port syntax' do
+      helpers = described_class.new
+      %w[http://vpn_service:8080/ https://gateway-1.lan.:8443 http://127.0.0.1:81
+         https://[2001:db8::2]:8443/proxy/].each do |address|
+        expect(helpers.redact_url_credentials(address)).to eq(address)
+      end
+      %w[http://host;token=synthetic/ https://user%3Aprivate%40gateway.test/ http://host%2Fsecret https://host:
+         http://@host http://[v1.tests]/ http://a..b http://999.1.1.1 http://host%23secret].each do |address|
+        expect(helpers.redact_url_credentials(address)).to eq('[invalid URL]')
+      end
+    end
+
     it 'masks percent-encoded URL credentials while preserving the endpoint' do
       expect(described_class.new.redact_url_credentials('https://user:secret%20pass@gluetun:8000/control'))
         .to eq('https://***@gluetun:8000/control')
@@ -629,12 +651,21 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
   end
 
   describe '#generate_wg_public_key' do
+    it 'rejects echoed keys and unsuccessful command output' do
+      key = Base64.strict_encode64('s' * 32)
+      allow(Open3).to receive(:capture3).and_return(
+        [key, '', instance_double(Process::Status, success?: true)],
+        [Base64.strict_encode64('p' * 32), 'private-stderr', instance_double(Process::Status, success?: false)]
+      )
+      2.times { expect(described_class.new.generate_wg_public_key(key)).to eq('error generating public key') }
+    end
+
     it 'returns error for invalid private key' do
       allow(Open3).to receive(:capture3)
         .with('wg', 'pubkey', stdin_data: "invalid_key\n")
         .and_return(['', "wg: Key is not the correct length or format\n"])
 
-      expect(Service::Helpers.new.generate_wg_public_key('invalid_key')).to eq('wg: Key is not the correct length or format') # rubocop:disable Layout/LineLength
+      expect(Service::Helpers.new.generate_wg_public_key('invalid_key')).to eq('error generating public key')
     end
   end
 
@@ -646,7 +677,7 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
     it 'uses array command arguments for known providers' do
       allow(Open3).to receive(:capture3)
         .with('timeout', '5', 'dig', 'myip.opendns.com', '@dns.opendns.com', '+short')
-        .and_return(["192.0.2.1\n", ''])
+        .and_return(["192.0.2.1\n", '', instance_double(Process::Status, success?: true)])
 
       expect(Service::Helpers.new.get_public_ip('opendns')).to eq("192.0.2.1\n")
     end

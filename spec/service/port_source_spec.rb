@@ -65,10 +65,10 @@ RSpec.describe Service::PortSource do # rubocop:disable Metrics/BlockLength
   end
 
   it 'propagates UDP failures and skips the TCP command' do
-    stub_mapping('udp', stdout: '', stderr: 'udp failed', status: failed_status)
+    stub_mapping('udp', stdout: '', stderr: 'private-udp-output', status: failed_status)
 
     expect { source.current_port }
-      .to raise_error(Service::Proton::MappingError, 'UDP NAT-PMP command failed: udp failed')
+      .to raise_error(Service::Proton::MappingError, 'UDP NAT-PMP command failed')
     expect(Open3).to have_received(:capture3).once
   end
 
@@ -90,10 +90,10 @@ RSpec.describe Service::PortSource do # rubocop:disable Metrics/BlockLength
 
   it 'preserves command stderr validation' do
     stub_mapping('udp', stdout: udp_output)
-    stub_mapping('tcp', stdout: tcp_output, stderr: 'mapping error')
+    stub_mapping('tcp', stdout: tcp_output, stderr: 'private-mapping-output')
 
     expect { source.current_port }
-      .to raise_error(Service::Proton::MappingError, 'TCP NAT-PMP command reported an error: mapping error')
+      .to raise_error(Service::Proton::MappingError, 'TCP NAT-PMP command reported an error')
   end
 
   [

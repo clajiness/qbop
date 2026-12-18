@@ -109,6 +109,14 @@ RSpec.describe Service::Gluetun do # rubocop:disable Metrics/BlockLength
     end
   end
 
+  it 'never promotes an untrusted URL parser message to a safe diagnostic' do
+    allow(Service::GluetunUrl).to receive(:parse).and_raise(Service::GluetunUrl::InvalidBaseUrl, 'private-marker')
+    expect { source }.to raise_error(described_class::PortError) do |error|
+      expect(error.full_message).not_to include('private-marker')
+      expect(error.cause).to be_nil
+    end
+  end
+
   it 'sanitizes unexpected client initialization errors and removes their causes' do
     allow(Faraday).to receive(:new).and_raise(ArgumentError, 'url-secret api-secret user-secret pass-secret')
 

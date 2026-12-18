@@ -37,14 +37,21 @@
     <% if entry.invalid_port_source? %>
     <p class="terminal-alert terminal-alert-error">PORT_SOURCE must be proton or gluetun. Update the environment if it manages this setting.</p>
     <% end %>
-    <% if entry.environment_override? && !entry.secret? && !entry.unset? %>
+    <% if entry.redacted_url? || (entry.environment_override? && !entry.secret? && !entry.unset?) %>
     <p class="setting-note">Current value: <code class="setting-current-value"><%= Rack::Utils.escape_html(entry.display_value) %></code></p>
     <% end %>
 
+    <% if entry.redacted_url? && !entry.environment_override? %>
+    <p class="setting-note">Leave the replacement blank to keep the current URL.</p>
+    <% end %>
     <form action="/settings/<%= entry.key %>" method="post" class="setting-form form-group" autocomplete="off">
       <%= request.env.fetch('rodauth').csrf_tag("/settings/#{entry.key}") %>
       <div class="setting-editor">
+        <% if entry.redacted_url? %>
+        <label for="setting-<%= entry.key %>">Replacement URL</label>
+        <% else %>
         <label for="setting-<%= entry.key %>"<%= ' class="setting-label-hidden"' unless entry.secret? %>><%= Rack::Utils.escape_html(entry.secret? ? (entry.source == :database ? 'Replacement credential' : 'New credential') : entry.label) %></label>
+        <% end %>
         <%= erb :_setting_input, locals: { entry: entry }, layout: false %>
       </div>
       <button class="btn btn-default btn-ghost" type="submit"<%= ' disabled' if entry.environment_override? %>>Save</button>

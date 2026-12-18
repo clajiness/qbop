@@ -91,6 +91,137 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     @client.post('/login', login: 'admin@example.com', password: 'correct horse battery staple', _csrf: token)
   end
 
+  it 'protects stored and overriding credentials across browser and API diagnostics without decryption' do
+    secrets = SpecSettingsSecrets::CREDENTIALS.flat_map do |key, (env_name, _)|
+      stored = "stored-private-#{key}"
+      settings.set(key, stored)
+      ENV[env_name] = "override-private-#{key}"
+      [stored, ENV.fetch(env_name)]
+    end
+    secrets << File.read(key_path) << File.read(File.join(File.dirname(key_path), 'session_secret.txt'))
+    Service::Seed.new
+    expect(Service::SettingsEncryption).not_to receive(:new)
+
+    responses = %w[/settings /about].map { |path| @client.get(path) }
+    responses.concat(%w[/api/about /api/stats].map { |path| status_api_get(path) })
+    expect(responses.map(&:status)).to all(eq(200))
+    health = status_api_get('/api/health')
+    expect(health.status).to eq(503) # No checks have run yet.
+    (responses << health).each do |response|
+      expect(response.body).not_to include(*secrets, @status_api_token, 'enc:v1:')
+    end
+  end
+
+  it 'sanitizes legacy URLs consistently without changing integration addresses' do
+    ENV['OPN_INTERFACE_ADDR'] = 'https://private%40user:private%2Fpass@[2001:db8::1]:8443/proxy/'
+    ENV['QBIT_ADDR'] = 'http://192.0.2.1:8080/?token=private-query#private-fragment'
+    ENV['GLUETUN_ADDR'] = 'https://private-user:private-pass@gluetun:8000/control/'
+    [@client.get('/settings'), @client.get('/about'), status_api_get('/api/about')].each do |response|
+      expect(response.status).to eq(200)
+      expect(response.body).to include('https://***@[2001:db8::1]:8443/proxy/', '[invalid URL]',
+                                       'https://***@gluetun:8000/control/')
+      expect(response.body).not_to include('private%40user', 'private%2Fpass', 'private-query', 'private-fragment',
+                                           'private-user', 'private-pass')
+    end
+    expect(Service::Helpers.new.env_variables).to include(
+      opnsense_interface_addr: ENV.fetch('OPN_INTERFACE_ADDR'), qbit_addr: ENV.fetch('QBIT_ADDR'),
+      gluetun_addr: ENV.fetch('GLUETUN_ADDR')
+    )
+  end
+
+  it 'rejects ambiguous URL authorities in every diagnostic response' do
+    ENV.update('GLUETUN_ADDR' => 'https://user%3Aprivate-gluetun-marker%40gateway.test/',
+               'OPN_INTERFACE_ADDR' => 'http://host;token=private-opn-marker/',
+               'QBIT_ADDR' => 'https://user%3Aprivate-qbit-marker%40gateway.test:8443/proxy/')
+    [@client.get('/settings'), @client.get('/about'), status_api_get('/api/about')].each do |response|
+      expect(response.status).to eq(200)
+      expect(response.body).not_to include('private-gluetun-marker', 'private-opn-marker', 'private-qbit-marker')
+      expect(response.body.scan('[invalid URL]').length).to be >= 3
+    end
+  end
+
+  it 'keeps a masked proxy URL on blank submission and permits replacement and removal' do
+    original = 'https://gateway.example/region-one/private-vpn-marker/'
+    expect_settings_redirect(save(:gluetun_addr, original))
+    page = @client.get('/settings')
+    expect_settings_notice(page, :gluetun_addr, 'saved', restart: true)
+    entry = card(page, :gluetun_addr)
+    expect(entry).to include('Current value:', 'https://gateway.example/[redacted]', 'Replacement URL')
+    expect([page.body, page.headers, @client.session].inspect).not_to include('private-vpn-marker')
+    field = entry[/<input [^>]*type="url"[^>]*>/]
+    expect(field).not_to include('required', '[redacted]')
+    value = field[/value="([^"]*)"/, 1]
+    expect(value).to eq('')
+
+    path = '/settings/gluetun_addr'
+    expect_settings_redirect(@client.post(path, value: value, _csrf: token(page, path)))
+    expect(@client.get('/settings').body).to include('GLUETUN_ADDR unchanged.')
+    expect(Setting[name: 'gluetun_addr'].value).to eq(original)
+    expect(Service::Helpers.new.env_variables[:gluetun_addr]).to eq(original)
+
+    expect_settings_redirect(save(:gluetun_addr, 'https://replacement.test/control/'))
+    expect(Service::Settings.new.value(:gluetun_addr)).to eq('https://replacement.test/control/')
+    expect_settings_redirect(clear(:gluetun_addr))
+    expect(Setting[name: 'gluetun_addr']).to be_nil
+    expect(Service::Settings.new.value(:gluetun_addr)).to eq('http://gluetun:8000')
+  end
+
+  %w[tenant%5Bredacted%5Dinfo %5Bredacted%5D-extra].each do |segment|
+    it "preserves a legitimate Gluetun proxy identifier containing #{segment}" do
+      address = "https://gateway.example/proxy/#{segment}/"
+      expect_settings_redirect(save(:gluetun_addr, address))
+      expect(Setting[name: 'gluetun_addr']&.value).to eq(address)
+      page = @client.get('/settings')
+      expect(card(page, :gluetun_addr)).to include('https://gateway.example/[redacted]')
+      expect(page.body).not_to include(segment)
+    end
+  end
+
+  it 'never stores a diagnostic URL placeholder when a replacement is submitted' do
+    original = 'https://gateway.example/private-path/'
+    settings.set(:gluetun_addr, original)
+    ['[invalid URL]', 'https://gateway.example/[redacted]', 'https://***@gateway.example/control/',
+     'https://gateway.example/%5Bredacted%5D'].each do |placeholder|
+      expect_settings_redirect(save(:gluetun_addr, placeholder))
+      expect(@client.get('/settings').body).to include('GLUETUN_ADDR must be')
+      expect(Setting[name: 'gluetun_addr'].value).to eq(original)
+    end
+  end
+
+  %i[opnsense_interface_addr qbit_addr].each do |key|
+    it "preserves masked legacy #{key} until explicitly replaced" do
+      original = 'https://private-legacy-user:private-legacy-password@integration.test/'
+      Setting.create(name: key.to_s, value: original)
+      page = @client.get('/settings')
+      expect(page.body).not_to include('private-legacy-')
+      expect(card(page, key)).to include('https://***@integration.test/', 'Replacement URL', 'value=""')
+      expect_settings_redirect(save(key, ''))
+      expect(Service::Settings.new.value(key)).to eq(original)
+      expect_settings_redirect(save(key, 'https://replacement.test/'))
+      expect(Service::Settings.new.value(key)).to eq('https://replacement.test/')
+    end
+  end
+
+  it 'reports WireGuard target failures without forwarding downstream messages to browser or API' do
+    ENV.update('OPN_INTERFACE_ADDR' => 'https://firewall.test', 'OPN_API_KEY' => 'private-key',
+               'OPN_API_SECRET' => 'private-secret')
+    url = 'https://firewall.test/api/wireguard/server/search_server?rowCount=-1'
+    stub_request(:get, url).to_return(status: 401, body: 'private-response').times(2)
+                           .then.to_return(body: 'private-malformed').times(2)
+                           .then.to_raise(Faraday::TimeoutError.new('private-timeout'))
+    ['HTTP 401', 'invalid JSON response', 'connection timed out'].each do |diagnostic|
+      page = @client.get('/tools')
+      api = status_api_get('/api/tools/wireguard-targets')
+      expect(page.status).to eq(200)
+      expect(api.status).to eq(422)
+      [page, api].each do |response|
+        expect(response.body).to include(diagnostic)
+        expect(response.body).not_to include('private-', @status_api_token)
+        expect(response['cache-control']).to eq('private, no-store')
+      end
+    end
+  end
+
   def card(response, key)
     response.body[%r{<fieldset class="setting-card[^"]*" id="setting-card-#{Regexp.escape(key.to_s)}">.*?</fieldset>}m]
   end

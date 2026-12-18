@@ -140,7 +140,7 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     source.set_current_port(12_345)
     port_source = instance_double(Service::Proton, name: 'proton')
     allow(port_source).to receive(:current_port)
-      .and_raise(Service::Proton::MappingError, 'TCP NAT-PMP command failed')
+      .and_raise(Service::Proton::MappingError.safe('TCP NAT-PMP command failed'))
     job.instance_variable_set(:@config, { proton_gateway: '10.2.0.1' })
     job.instance_variable_set(:@port_source, port_source)
     job.instance_variable_set(:@port_data, source)
@@ -150,7 +150,7 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     expect(source.get_last_checked).to be_nil
     expect(PortTransition.count).to eq(0)
     expect(logger).to have_received(:error).with('Proton has returned an error:')
-    expect(logger).to have_received(:error).with(instance_of(Service::Proton::MappingError))
+    expect(logger).to have_received(:error).with('TCP NAT-PMP command failed')
   end
 
   it 'preserves missing-port logging and state when the source returns nil' do

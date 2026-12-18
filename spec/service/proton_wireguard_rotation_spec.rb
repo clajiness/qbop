@@ -376,7 +376,7 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
 
     expect do
       rotation_for(opnsense).rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
-    end.to raise_error(described_class::Error, /peer proton-peer must be enabled before import/)
+    end.to raise_error(described_class::Error, /peer must be enabled before import/)
   end
 
   it 'rejects a peer shared with another instance before mutation' do
@@ -499,6 +499,31 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     end.to raise_error(described_class::Error, /rotation failed/)
   end
 
+  it 'reports the failed operation and verifies rollback after an HTTP denial during apply' do
+    base = 'https://opnsense.local/api/wireguard'
+    stub_request(:get, "#{base}/server/get_server/#{instance_uuid}")
+      .to_return(body: { server: instance_record }.to_json)
+    stub_request(:get, "#{base}/client/get_client/#{peer_uuid}").to_return(body: { client: peer_record }.to_json)
+    writes = stub_request(:post, "#{base}/server/set_server/#{instance_uuid}").to_return(body: '{"result":"saved"}')
+    apply = stub_request(:post, "#{base}/service/reconfigure")
+            .to_return({ status: 403, body: 'private-response' }, { body: '{"result":"ok"}' })
+    runtime = stub_request(:get, "#{base}/service/show?rowCount=-1")
+              .to_return(body: { rows: runtime_records }.to_json)
+
+    expect do
+      described_class.new(config, lock_path: lock_file.path)
+                     .rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
+    end.to raise_error(described_class::Error) { |error|
+      expect(error.message).to include('apply the wireguard configuration', 'HTTP 403', 'rollback completed')
+      expect(error.full_message).not_to include('private-response', 'test_api_secret', 'old-instance-private-key',
+                                                'preserved-preshared-key', instance_uuid)
+      expect(error.cause).to be_nil
+    }
+    expect(writes).to have_been_requested.twice
+    expect(apply).to have_been_requested.twice
+    expect(runtime).to have_been_requested.once
+  end
+
   it 'reports an incomplete rollback when restoring a changed record fails' do
     opnsense = instance_double(Service::Opnsense)
     stub_pair(opnsense)
@@ -507,17 +532,20 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     expect(opnsense).to receive(:reconfigure_wireguard).ordered
     expect(opnsense).to receive(:save_wireguard_peer).with(
       peer_uuid, new_peer
-    ).ordered.and_raise(Faraday::TimeoutError)
+    ).ordered.and_raise(Faraday::TimeoutError, 'secret-update-url')
     expect(opnsense).to receive(:save_wireguard_peer).with(
       peer_uuid, old_peer
-    ).ordered.and_raise(Faraday::TimeoutError)
+    ).ordered.and_raise(Faraday::ConnectionFailed, 'secret-restore-url')
     expect(opnsense).to receive(:reconfigure_wireguard).ordered
     expect(opnsense).to receive(:save_wireguard_instance).with(instance_uuid, 'enabled' => '1').ordered
     expect(opnsense).to receive(:reconfigure_wireguard).ordered
 
     expect do
       rotation_for(opnsense).rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
-    end.to raise_error(described_class::Error, /rollback incomplete: peer restore failed/)
+    end.to raise_error(described_class::Error, /rollback incomplete: peer restore failed/) { |error|
+      expect(error.message).to include('connection timed out', 'connection failed')
+      expect(error.full_message).not_to include('secret-update-url', 'secret-restore-url')
+    }
   end
 
   it 'restores both records and applies before re-enabling when the middle apply fails' do

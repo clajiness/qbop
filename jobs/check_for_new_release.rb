@@ -1,3 +1,5 @@
+require_relative '../service/integration_error'
+
 class CheckForNewReleases # rubocop:disable Style/Documentation
   include SuckerPunch::Job
   SuckerPunch.shutdown_timeout = 1
@@ -58,7 +60,7 @@ class CheckForNewReleases # rubocop:disable Style/Documentation
 
   def log_error(error)
     @logger.error('[CheckForNewReleases] error while checking for releases:')
-    @logger.error(error)
+    @logger.error(Service::IntegrationError.describe(error))
   end
 
   def sleep_until_next_check

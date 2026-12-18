@@ -74,7 +74,7 @@
 
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/about</code></legend>
-    <p>returns build, schema, ruby, uptime, and non-secret configuration information. configured credentials are masked.</p>
+    <p>returns build, schema, ruby, uptime, and non-secret configuration information. integration credentials, including <code>qbit_user</code>, always appear as <code>***</code>. integration URLs hide embedded credentials.</p>
     <p><code>opn_alias_name</code> reports the effective opnsense alias: a populated <code>OPN_ALIAS_NAME</code> takes precedence, otherwise <code>OPN_PROTON_ALIAS_NAME</code> is used. the legacy <code>opn_proton_alias_name</code> field remains available with its configured value.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
@@ -82,7 +82,7 @@
   "$QBOP_URL/api/about"</code></pre>
     <pre><code>{
   "about": {"app_version":"v3.0.0","commit_sha":"...","schema_version":7,"uptime":3600},
-  "env_variables": {"opn_api_key":"***","opn_api_secret":"***","qbit_pass":"***"}
+  "env_variables": {"opn_api_key":"***","opn_api_secret":"***","qbit_user":"***","qbit_pass":"***"}
 }</code></pre>
     <p><strong>status:</strong> <code>200</code>, <code>401</code></p>
   </fieldset>

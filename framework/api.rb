@@ -136,8 +136,8 @@ module Framework
       targets = Service::Opnsense.new(Service::Helpers.new.wireguard_config).wireguard_targets
 
       { 'wireguard_targets' => targets }
-    rescue Service::Opnsense::WireguardImportError => e
-      error!({ 'error' => e.message }, 422)
+    rescue Service::IntegrationError => e
+      error!({ 'error' => Service::IntegrationError.describe(e) }, 422)
     end
 
     post '/tools/wireguard-import' do
@@ -155,9 +155,9 @@ module Framework
       status 200
       { 'wireguard_import' => result }
     rescue Service::ProtonWireguardRotation::Busy => e
-      error!({ 'error' => e.message }, 409)
-    rescue Service::ProtonWireguard::ImportError, Service::ProtonWireguardRotation::Error => e
-      error!({ 'error' => e.message }, 422)
+      error!({ 'error' => Service::IntegrationError.describe(e) }, 409)
+    rescue Service::IntegrationError => e
+      error!({ 'error' => Service::IntegrationError.describe(e) }, 422)
     end
 
     get '/tools/public-ip' do
@@ -241,6 +241,7 @@ module Framework
           uptime: Framework::Uptime.uptime_seconds.to_i
         },
         'env_variables' => {
+          **Service::Settings::DIAGNOSTIC_MASKS,
           'ui_mode': ENV['UI_MODE'],
           'loop_freq': settings.value(:loop_freq),
           'required_attempts': ENV['REQUIRED_ATTEMPTS'],
@@ -249,23 +250,15 @@ module Framework
           'log_to_stdout': helpers.true?(ENV['LOG_TO_STDOUT']),
           'port_source': Service::PortSource.name(port_source: settings.value(:port_source)),
           'gluetun_addr': helpers.redact_url_credentials(settings.value(:gluetun_addr)),
-          'gluetun_api_key': '***',
-          'gluetun_user': '***',
-          'gluetun_pass': '***',
           'gluetun_ssl_verify': settings.value(:gluetun_ssl_verify),
           'proton_gateway': settings.value(:proton_gateway),
           'opn_skip': helpers.true?(ENV['OPN_SKIP']),
-          'opn_interface_addr': ENV['OPN_INTERFACE_ADDR'],
-          'opn_api_key': '***',
-          'opn_api_secret': '***',
+          'opn_interface_addr': helpers.redact_url_credentials(ENV['OPN_INTERFACE_ADDR']),
           'opn_alias_name': settings.value(:opnsense_alias_name),
           'opn_proton_alias_name': ENV['OPN_PROTON_ALIAS_NAME'],
           'opn_ssl_verify': helpers.true?(ENV['OPN_SSL_VERIFY']),
           'qbit_skip': helpers.true?(ENV['QBIT_SKIP']),
-          'qbit_addr': ENV['QBIT_ADDR'],
-          'qbit_api_key': '***',
-          'qbit_user': ENV['QBIT_USER'],
-          'qbit_pass': '***',
+          'qbit_addr': helpers.redact_url_credentials(ENV['QBIT_ADDR']),
           'qbit_ssl_verify': helpers.true?(ENV['QBIT_SSL_VERIFY'])
         } }
     end

@@ -99,6 +99,8 @@ An authoritative environment variable takes precedence over a saved setting, whi
 
 **Save** creates a database override, even when you save the displayed default. **Clear qbop override** removes the saved value even while an ENV variable takes precedence. Manage environment variables separately in Compose.
 
+When Settings hides part of a saved URL, leave **Replacement URL** blank to keep the current address. Enter a complete URL to replace it, or use **Clear qbop override** to remove it.
+
 Empty ENV placeholders generally let saved values take effect. Some retain their legacy blank behavior when no saved value exists. An explicitly blank `PORT_SOURCE` fails startup, and an explicit boolean `false` overrides the saved value. For firewall aliases, qbop uses the first populated value from `OPN_ALIAS_NAME`, `OPN_PROTON_ALIAS_NAME`, and the saved alias, in that order.
 
 ### Restart behavior
@@ -406,7 +408,9 @@ Open `/api-docs` for endpoint descriptions, examples, and status codes. Create a
 
 `/api/health` returns `503` if an enabled service lacks a successful check within the last three loop intervals. Skipped integrations are excluded. Recent checks can still count as healthy briefly after job initialization fails.
 
-`/api/about` retains legacy ENV-derived fields and masks credentials. The browser About page shows configured values.
+The browser About page shows configured values. `/api/about` retains its legacy environment-derived fields. Both mask integration credentials as `***`, including `qbit_user` even when blank or unset. Settings and both About responses hide embedded URL credentials and show `[invalid URL]` for malformed addresses or URLs with queries or fragments. Common reverse-proxy paths remain visible. Other paths appear as `/[redacted]` because they can contain tokens.
+
+qbop sends `Cache-Control: private, no-store` on dynamic pages and API responses, including diagnostics, errors and redirects. Public static files retain their existing cache behavior.
 
 ## Upgrading to v3.6.0
 
@@ -487,7 +491,7 @@ With `LOG_TO_STDOUT=true`, new entries go to container stdout, so `/logs` contin
 
 ### Reverse proxies and live connections
 
-Reverse proxies should allow streaming `/events`, disable response buffering/caching there, and use a read timeout longer than the 15-second heartbeat interval. qbop sends `X-Accel-Buffering: no` and `Cache-Control: no-cache`; HTML partials use `no-store`.
+Reverse proxies should allow streaming `/events`, disable response buffering/caching there, and use a read timeout longer than the 15-second heartbeat interval. qbop sends `X-Accel-Buffering: no` and `Cache-Control: private, no-store, no-cache`. HTML partials use `private, no-store`.
 
 The default server allows eight live browser connections. Additional connections retry automatically. See [Server process and event limits](#server-process-and-event-limits) for custom Puma configurations.
 

@@ -1,6 +1,7 @@
 require 'time'
+require 'ipaddr'
 require_relative 'event_logger'
-require_relative 'gluetun_url'
+require_relative 'diagnostic_url'
 require_relative 'settings'
 
 module Service
@@ -8,7 +9,12 @@ module Service
   # and parsing specific configuration values used in the application.
   class Helpers # rubocop:disable Metrics/ClassLength
     HISTORY_PAGE_SIZES = [25, 50, 100].freeze
-    PUBLIC_IP_PROVIDERS = %w[akamai cloudflare google opendns].freeze
+    PUBLIC_IP_PROVIDERS = {
+      'akamai' => %w[whoami.akamai.net. @ns1-1.akamaitech.net.],
+      'cloudflare' => %w[whoami.cloudflare ch txt @1.1.1.1],
+      'google' => %w[o-o.myaddr.l.google.com txt @ns1.google.com],
+      'opendns' => %w[myip.opendns.com @dns.opendns.com]
+    }.transform_values(&:freeze).freeze
 
     def env_variables
       Settings.keys.to_h { |key| [key, settings.value(key)] }.merge(
@@ -104,11 +110,7 @@ module Service
     end
 
     def redact_url_credentials(url)
-      uri = GluetunUrl.parse(url)
-      uri.userinfo = '***' if uri.userinfo
-      uri.to_s
-    rescue URI::InvalidURIError, GluetunUrl::InvalidBaseUrl
-      '[invalid URL]'
+      DiagnosticUrl.redact(url)
     end
 
     def get_db_version
@@ -202,33 +204,28 @@ module Service
     end
 
     def generate_wg_public_key(private_key)
-      stdout, stderr = Open3.capture3(
+      stdout, _, status = Open3.capture3(
         'wg', 'pubkey', stdin_data: "#{private_key}\n"
       )
 
-      stdout.empty? ? stderr.chomp : stdout.chomp
+      key = stdout.chomp
+      return key if status&.success? && key != private_key && key.match?(%r{\A[A-Za-z0-9+/]{43}=\z})
+
+      'error generating public key'
     rescue StandardError
       'error generating public key'
     end
 
-    def get_public_ip(provider) # rubocop:disable Metrics/MethodLength,Metrics/CyclomaticComplexity
-      provider = public_ip_provider(provider)
-      return 'unknown provider' unless provider
+    def get_public_ip(provider)
+      args = PUBLIC_IP_PROVIDERS[public_ip_provider(provider)]
+      return 'unknown provider' unless args
 
-      case provider
-      when 'akamai'
-        stdout, stderr = Open3.capture3('timeout', '5', 'dig', 'whoami.akamai.net.', '@ns1-1.akamaitech.net.', '+short')
-      when 'cloudflare'
-        stdout, stderr = Open3.capture3('timeout', '5', 'dig', 'whoami.cloudflare', 'ch', 'txt', '@1.1.1.1', '+short')
-      when 'google'
-        stdout, stderr = Open3.capture3(
-          'timeout', '5', 'dig', 'o-o.myaddr.l.google.com', 'txt', '@ns1.google.com', '+short'
-        )
-      when 'opendns'
-        stdout, stderr = Open3.capture3('timeout', '5', 'dig', 'myip.opendns.com', '@dns.opendns.com', '+short')
-      end
+      stdout, _, status = Open3.capture3('timeout', '5', 'dig', *args, '+short')
+      return 'error retrieving public ip' unless status.success?
 
-      stdout.empty? ? stderr&.tr('"', '') : stdout&.tr('"', '')
+      address = stdout.tr('"', '')
+      IPAddr.new(address.strip)
+      address
     rescue StandardError
       'error retrieving public ip'
     end

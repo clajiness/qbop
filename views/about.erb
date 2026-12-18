@@ -69,23 +69,23 @@
   LOG_TO_STDOUT: <%= Rack::Utils.escape_html(@log_to_stdout) %><br>
   PORT_SOURCE: <%= Rack::Utils.escape_html(@port_source_name) %><br>
   GLUETUN_ADDR: <%= Rack::Utils.escape_html(@gluetun_addr) %><br>
-  GLUETUN_API_KEY: ***<br>
-  GLUETUN_USER: ***<br>
-  GLUETUN_PASS: ***<br>
+  GLUETUN_API_KEY: <%= @credential_masks.fetch(:gluetun_api_key) %><br>
+  GLUETUN_USER: <%= @credential_masks.fetch(:gluetun_user) %><br>
+  GLUETUN_PASS: <%= @credential_masks.fetch(:gluetun_pass) %><br>
   GLUETUN_SSL_VERIFY: <%= Rack::Utils.escape_html(@gluetun_ssl_verify) %><br>
   PROTON_GATEWAY: <%= Rack::Utils.escape_html(@proton_gateway) %><br>
   OPN_SKIP: <%= Rack::Utils.escape_html(@opn_skip) %><br>
   OPN_INTERFACE_ADDR: <%= Rack::Utils.escape_html(@opn_interface_addr) %><br>
-  OPN_API_KEY: <%= Rack::Utils.escape_html(@opn_api_key) %><br>
-  OPN_API_SECRET: <%= Rack::Utils.escape_html(@opn_api_secret) %><br>
+  OPN_API_KEY: <%= @credential_masks.fetch(:opn_api_key) %><br>
+  OPN_API_SECRET: <%= @credential_masks.fetch(:opn_api_secret) %><br>
   OPN_ALIAS_NAME: <%= Rack::Utils.escape_html(@opn_alias_name) %><br>
   OPN_PROTON_ALIAS_NAME: <%= Rack::Utils.escape_html(@opn_proton_alias_name) %><br>
   OPN_SSL_VERIFY: <%= Rack::Utils.escape_html(@opn_ssl_verify) %><br>
   QBIT_SKIP: <%= Rack::Utils.escape_html(@qbit_skip) %><br>
   QBIT_ADDR: <%= Rack::Utils.escape_html(@qbit_addr) %><br>
-  QBIT_API_KEY: <%= Rack::Utils.escape_html(@qbit_api_key) %><br>
-  QBIT_USER: <%= Rack::Utils.escape_html(@qbit_user) %><br>
-  QBIT_PASS: <%= Rack::Utils.escape_html(@qbit_pass) %><br>
+  QBIT_API_KEY: <%= @credential_masks.fetch(:qbit_api_key) %><br>
+  QBIT_USER: <%= @credential_masks.fetch(:qbit_user) %><br>
+  QBIT_PASS: <%= @credential_masks.fetch(:qbit_pass) %><br>
   QBIT_SSL_VERIFY: <%= Rack::Utils.escape_html(@qbit_ssl_verify) %><br>
   WEB_AUTH_ENABLED: <%= Rack::Utils.escape_html(@web_auth_enabled) %><br>
   OIDC_ENABLED: <%= Rack::Utils.escape_html(@oidc_enabled) %><br>

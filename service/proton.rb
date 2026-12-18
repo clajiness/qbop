@@ -1,8 +1,10 @@
+require_relative 'integration_error'
+
 module Service
   # The Proton class provides methods to interact with NAT-PMP (Network Address Translation Port Mapping Protocol)
   # using the `natpmpc` command-line tool.
   class Proton
-    class MappingError < StandardError; end
+    class MappingError < IntegrationError; end
 
     def initialize(helpers, gateway: helpers.env_variables[:proton_gateway])
       @helpers = helpers
@@ -32,7 +34,7 @@ module Service
       tcp_port = mapped_port(response.fetch(:tcp), 'TCP')
       return udp_port if udp_port == tcp_port
 
-      raise MappingError, "UDP and TCP NAT-PMP ports do not match (#{udp_port} and #{tcp_port})"
+      raise MappingError.safe("UDP and TCP NAT-PMP ports do not match (#{udp_port} and #{tcp_port})")
     end
 
     def parse_response(proton_response, protocol = nil)
@@ -49,17 +51,14 @@ module Service
       port = parse_response(result[:stdout], protocol)
       return port if port&.between?(1024, 65_535)
 
-      raise MappingError, "#{protocol} NAT-PMP response did not contain a valid mapped port"
+      raise MappingError.safe("#{protocol} NAT-PMP response did not contain a valid mapped port")
     end
 
     def validate_command_result(result, protocol)
-      detail = result[:stderr].to_s.strip
-      unless result[:status]&.success?
-        raise MappingError, "#{protocol} NAT-PMP command failed#{": #{detail}" unless detail.empty?}"
-      end
-      return if detail.empty?
+      raise MappingError.safe("#{protocol} NAT-PMP command failed") unless result[:status]&.success?
+      return if result[:stderr].to_s.strip.empty?
 
-      raise MappingError, "#{protocol} NAT-PMP command reported an error: #{detail}"
+      raise MappingError.safe("#{protocol} NAT-PMP command reported an error")
     end
 
     def natpmpc_command(timeout, protocol, proton_gateway)

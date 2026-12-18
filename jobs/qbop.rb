@@ -1,3 +1,4 @@
+require_relative '../service/integration_error'
 require_relative '../service/port_source'
 require_relative '../service/synchronization_configuration'
 
@@ -166,7 +167,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
 
     if changes_status != 200
       PortTransition.mark_error('opnsense', forwarded_port, source_name: @port_source.name)
-      @logger.error("OPNsense's change was not applied - response code: #{changes_status}")
+      @logger.error("OPNsense's change was not applied - #{Service::IntegrationError.http_failure(changes_status)}")
       return
     end
 
@@ -216,7 +217,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
 
     if response_status != 200
       PortTransition.mark_error('qbit', forwarded_port, source_name: @port_source.name)
-      @logger.error("qBit port was not updated - response code: #{response_status}")
+      @logger.error("qBit port was not updated - #{Service::IntegrationError.http_failure(response_status)}")
       return
     end
 
@@ -255,6 +256,6 @@ class Qbop # rubocop:disable Metrics/ClassLength
 
   def log_error(source_name, error)
     @logger.error("#{source_name} has returned an error:")
-    @logger.error(error)
+    @logger.error(Service::IntegrationError.describe(error))
   end
 end

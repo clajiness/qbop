@@ -24,7 +24,7 @@ module Framework
 
       body.close if body.respond_to?(:close)
       headers = headers.except('location', 'content-type', 'content-length')
-      [204, headers.merge('hx-redirect' => '/login', 'cache-control' => 'no-store'), []]
+      [204, headers.merge('hx-redirect' => '/login'), []]
     end
     private_class_method :htmx_login_redirect
 

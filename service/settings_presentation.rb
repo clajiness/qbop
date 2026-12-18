@@ -1,6 +1,5 @@
 require 'forwardable'
 require_relative 'settings'
-require_relative 'helpers'
 
 module Service
   # Descriptions and controls for the browser editor; resolution and validation remain in Settings.
@@ -50,7 +49,7 @@ module Service
     Entry = Data.define(:metadata, :description, :restart_required) do
       extend Forwardable
       def_delegators :metadata, :key, :label, :value, :source, :environment_name, :environment_override?,
-                     :secret?, :database_value_present?, :default?, :unset?, :default_value,
+                     :secret?, :redacted_url?, :database_value_present?, :default?, :unset?, :default_value,
                      :choices, :minimum, :maximum
 
       def restart_required? = restart_required
@@ -69,16 +68,13 @@ module Service
       end
 
       def input_value
-        return if secret?
+        return if secret? || redacted_url?
 
         metadata.input_type == :boolean ? (value.to_s.downcase == 'true').to_s : display_value
       end
 
       def display_value
-        return '' if secret? || value.nil?
-        return value.to_s unless metadata.input_type == :url && !value.to_s.strip.empty?
-
-        Helpers.new.redact_url_credentials(value)
+        secret? ? '' : value.to_s
       end
 
       def source_label

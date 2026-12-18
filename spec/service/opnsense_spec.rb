@@ -61,7 +61,7 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
   end
 
   it 'returns an alias UUID' do
-    response = instance_double(Faraday::Response, body: '{"uuid":"alias-uuid"}')
+    response = instance_double(Faraday::Response, status: 200, body: '{"uuid":"alias-uuid"}')
 
     allow(Faraday).to receive(:new).and_return(conn)
     allow(conn).to receive(:get).and_yield(request).and_return(response)
@@ -75,6 +75,7 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
   it 'returns an alias value' do
     response = instance_double(
       Faraday::Response,
+      status: 200,
       body: '{"alias":{"aliases":{"alias":{"alias-uuid":{"content":{"0":{"value":"54321"}}}}}}}'
     )
 
@@ -85,6 +86,40 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
 
     expect(request.url_path).to eq('/api/firewall/alias/get')
     expect(value).to eq(54_321)
+  end
+
+  [302, 400, 401, 403, 404, 429, 500, 503].each do |status|
+    it "reports HTTP #{status} before parsing an alias response" do
+      stub_request(:get, 'https://opnsense.local/api/firewall/alias/get')
+        .to_return(status: status, body: 'private-content', headers: { 'Location' => 'https://private-redirect.test' })
+      client = described_class.new(config)
+      expect { client.get_alias_value('alias-id') }.to raise_error(Service::IntegrationError) do |error|
+        expect(error.message).to include('alias', "HTTP #{status}")
+        expect(error.message).to include('unexpected redirect') if status == 302
+        expect(error.full_message).not_to include('private-', 'test_api_secret', 'Authorization')
+        expect(error.cause).to be_nil
+      end
+    end
+  end
+
+  it 'keeps malformed successful alias reads out of the exception chain' do
+    stub_request(:get, 'https://opnsense.local/api/firewall/alias/get_alias_uuid/test_alias')
+      .to_return(body: '{"uuid":"private-body')
+    expect { described_class.new(config).get_alias_uuid }.to raise_error(Service::IntegrationError) do |error|
+      expect(error.message).to include('alias', 'invalid JSON')
+      expect(error.full_message).not_to include('private-body')
+      expect(error.cause).to be_nil
+    end
+  end
+
+  it 'identifies a rejected WireGuard operation without its URL or body' do
+    stub_request(:post, 'https://opnsense.local/api/wireguard/service/reconfigure')
+      .to_return(status: 403, body: 'private-validation')
+    expect { described_class.new(config).reconfigure_wireguard }
+      .to raise_error(described_class::WireguardImportError) do |error|
+        expect(error.message).to include('apply', 'wireguard', 'HTTP 403')
+        expect(error.full_message).not_to include('private-validation', '/api/wireguard/')
+      end
   end
 
   it 'sets an alias value' do
@@ -105,13 +140,13 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
     response = instance_double(
       Faraday::Response,
       status: 200,
-      body: '{"result":"failed","validations":{"alias.content":"invalid port"}}'
+      body: '{"result":"failed","validations":{"alias.content":"downstream-secret"}}'
     )
     allow(Faraday).to receive(:new).and_return(conn)
     allow(conn).to receive(:post).and_yield(request).and_return(response)
 
     expect { described_class.new(config).set_alias_value(54_321, 'alias-uuid') }
-      .to raise_error(described_class::AliasUpdateError, /alias.content: invalid port/)
+      .to raise_error(described_class::AliasUpdateError, 'opnsense rejected the alias update')
   end
 
   it 'rejects a malformed alias-update response body' do
@@ -120,7 +155,7 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
     allow(conn).to receive(:post).and_yield(request).and_return(response)
 
     expect { described_class.new(config).set_alias_value(54_321, 'alias-uuid') }
-      .to raise_error(described_class::AliasUpdateError, /invalid response/)
+      .to raise_error(described_class::AliasUpdateError, /alias update failed: invalid JSON response/)
   end
 
   it 'rejects an unexpected alias-update response body' do
@@ -149,6 +184,17 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
 
     expect(described_class.new(config).apply_changes).to eq(response)
     expect(request.url_path).to eq('/api/firewall/alias/reconfigure')
+  end
+
+  it 'reports a failed WireGuard save without echoing results, validation details or submitted keys' do
+    stub_request(:post, "https://opnsense.local/api/wireguard/server/set_server/#{instance_uuid}")
+      .to_return(body: { result: 'private-result', validations: { privkey: 'private-validation' } }.to_json)
+
+    expect { described_class.new(config).save_wireguard_instance(instance_uuid, 'privkey' => 'private-submitted') }
+      .to raise_error(described_class::WireguardImportError) do |error|
+        expect(error.message).to include('could not update the wireguard instance')
+        expect(error.full_message).not_to include('private-', instance_uuid)
+      end
   end
 
   it 'allows enough time for OPNsense to finish a synchronous WireGuard apply' do

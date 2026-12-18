@@ -91,8 +91,8 @@ module Framework
       end
 
       @oidc_public_url = value.delete_suffix('/') if name == 'OIDC_PUBLIC_URL'
-    rescue URI::InvalidURIError
-      raise Error, "#{name} must be a valid URL"
+    rescue URI::Error, EncodingError
+      raise Error, "#{name} must be a valid URL", cause: nil
     end
 
     def valid_url?(uri, origin_only:, allow_loopback_http:)

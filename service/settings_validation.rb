@@ -76,20 +76,22 @@ module Service
       requirement = "must be an HTTP(S) #{scope} with a host and a valid port, without userinfo, query, or fragment."
       input = value.is_a?(String) ? value.strip : ''
       uri = GluetunUrl.parse(input)
-      invalid!(definition, requirement) if invalid_url_authority?(uri, input)
+      invalid!(definition, requirement) if invalid_url_components?(uri, input)
       invalid!(definition, requirement) if definition[:root_url] && !['', '/'].include?(uri.path)
 
       input
-    rescue URI::InvalidURIError, GluetunUrl::InvalidBaseUrl
+    rescue URI::Error, GluetunUrl::InvalidBaseUrl, EncodingError
       invalid!(definition, requirement)
     end
     private_class_method :url
 
-    def self.invalid_url_authority?(uri, input)
+    def self.invalid_url_components?(uri, input)
       # URI drops an empty userinfo/port delimiter, so also check the submitted authority.
       authority = input[%r{\Ahttps?://([^/?#]*)}i, 1]
-      uri.userinfo || authority&.include?('@') || authority&.end_with?(':')
+      return true if uri.userinfo || authority&.include?('@') || authority&.end_with?(':')
+
+      URI::DEFAULT_PARSER.unescape(uri.path) == '/[redacted]'
     end
-    private_class_method :invalid_url_authority?
+    private_class_method :invalid_url_components?
   end
 end

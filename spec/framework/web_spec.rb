@@ -8,6 +8,7 @@ require_relative '../support/settings_secret_helper'
 require_relative '../../service/helpers'
 require_relative '../../framework/uptime'
 require_relative '../../framework/web'
+require_relative '../../framework/cache_policy'
 
 SpecDatabase.reset!
 Framework::Web.set :environment, :test
@@ -22,7 +23,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       rodauth = double('rodauth', scope: scope, logged_in?: false)
       allow(rodauth).to receive(:csrf_tag).and_return('')
       env['rodauth'] = rodauth
-      described_class.call(env)
+      Framework::CachePolicy.new(described_class).call(env)
     end)
   end
 
@@ -83,14 +84,14 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       expect(response.body).not_to include(*forbidden, 'enc:v1:')
     end
 
-    it 'retains the historical ENV username display without displaying a decrypted DB username' do
+    it 'masks the username even when the environment overrides a database value' do
       settings.set(:qbit_user, 'database-private-username')
       ENV['QBIT_USER'] = 'legacy-visible-env-user'
 
       response = web_request.get('/about')
 
-      expect(response.body).to include('QBIT_USER: legacy-visible-env-user')
-      expect(response.body).not_to include('database-private-username')
+      expect(response.body).to include('QBIT_USER: ***')
+      expect(response.body).not_to include('database-private-username', 'legacy-visible-env-user')
     end
 
     it 'renders About and dynamic log display settings without decrypting broken credentials' do
@@ -137,9 +138,9 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.status).to eq(200)
     expect(response.body).to include('UI_MODE: &lt;em&gt;theme&lt;/em&gt;',
                                      'OPN_PROTON_ALIAS_NAME: &lt;em&gt;alias&lt;/em&gt;',
-                                     'QBIT_USER: &lt;em&gt;username&lt;/em&gt;',
-                                     'OPN_INTERFACE_ADDR: http://firewall/&lt;em&gt;path&lt;/em&gt;',
-                                     'QBIT_ADDR: http://qbit/&lt;em&gt;path&lt;/em&gt;')
+                                     'QBIT_USER: ***',
+                                     'OPN_INTERFACE_ADDR: [invalid URL]',
+                                     'QBIT_ADDR: [invalid URL]')
   end
 
   it 'shows effective stored settings on about and applies the stored UI mode to the layout' do
@@ -488,18 +489,18 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
 
   it 'keeps the tools page available when WireGuard target loading fails' do
     allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_raise(
-      Service::Opnsense::WireguardImportError, 'could not load OPNsense WireGuard targets: unavailable'
+      Service::Opnsense::WireguardImportError, 'downstream-private-details'
     )
 
     response = web_request.get('/tools')
 
     expect(response.status).to eq(200)
     expect(response.body).to include(
-      'could not load OPNsense WireGuard targets: unavailable',
+      'integration request failed',
       'generate wireguard public key',
       'get public ip address'
     )
-    expect(response.body).not_to include('id="wgimportform"')
+    expect(response.body).not_to include('id="wgimportform"', 'downstream-private-details')
     expect(response.body).not_to include('reload tools to use the wireguard importer')
   end
 
@@ -602,7 +603,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     rotation = instance_double(Service::ProtonWireguardRotation)
     allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
     allow(rotation).to receive(:rotate).and_raise(
-      Service::ProtonWireguardRotation::Error, 'rotation failed; rollback completed'
+      Service::ProtonWireguardRotation::Error.safe('rotation failed; rollback completed')
     )
 
     response = web_request.post(
@@ -624,7 +625,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     rotation = instance_double(Service::ProtonWireguardRotation)
     allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
     allow(rotation).to receive(:rotate)
-      .and_raise(Service::ProtonWireguardRotation::Busy, 'another rotation is already in progress')
+      .and_raise(Service::ProtonWireguardRotation::Busy.safe('another rotation is already in progress'))
 
     response = web_request.post(
       '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
@@ -746,7 +747,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     PortTransition.mark_synced('opnsense', transition.new_port)
     response = web_request.get('/partials/status')
     expect(response.status).to eq(200)
-    expect(response['cache-control']).to eq('no-store')
+    expect(response['cache-control']).to eq('private, no-store')
     expect(response.body).to include('current port: 12345', 'sync: synced', 'sync: pending')
     expect(response.body).not_to include('<!doctype', '<script', 'terminal-nav', '<form')
 
@@ -773,7 +774,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     allow_any_instance_of(Service::Helpers).to receive(:log_lines_to_a).with(500, false).and_return(['oldest'])
     partial = web_request.get('/partials/logs?lines=500&direction=asc')
     expect(partial.status).to eq(200)
-    expect(partial['cache-control']).to eq('no-store')
+    expect(partial['cache-control']).to eq('private, no-store')
     expect(partial.body).to include('last 500 lines of log output, oldest first', 'oldest')
     expect(partial.body).not_to include('<!doctype', '<form')
   end
@@ -794,7 +795,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     )
     partial = web_request.get('/partials/history?page=2&per_page=50')
     expect(partial.status).to eq(200)
-    expect(partial['cache-control']).to eq('no-store')
+    expect(partial['cache-control']).to eq('private, no-store')
     expect(partial.body).to include('showing 51&ndash;61 of 61', 'page 2 of 2', '/history?page=1&per_page=50')
     expect(partial.body).not_to include('<!doctype', '<form', 'refresh=')
   end

@@ -63,6 +63,10 @@ module Service
                    blank_is_absent: true, preserve_blank: true, write: :secret, secret: true }
     }.transform_values(&:freeze).freeze
     SECRET_NAMES = DEFINITIONS.values.filter_map { |definition| definition[:name] if definition[:secret] }.freeze
+    # About and /api/about use the same public names. Never resolve a credential to mask it.
+    DIAGNOSTIC_MASKS = DEFINITIONS.each_value.with_object({}) do |definition, masks|
+      masks[definition[:environment].first.downcase.to_sym] = '***'.freeze if definition[:secret]
+    end.freeze
     private_constant :DEFINITIONS, :SECRET_NAMES
 
     def initialize(environment: ENV, encryption_key_path: SettingsEncryptionKey::DEFAULT_PATH)
@@ -98,8 +102,10 @@ module Service
       result = resolve_setting(definition, include_secret: false, stored_values: stored_values)
       range = definition[:range]
       database_present = stored_values ? stored_values.key?(definition.fetch(:name)) : database_value_present?(key)
+      display_value = result.display_value
       SettingsMetadata.new(
-        key: key, label: definition.fetch(:environment).first, value: result.value, source: result.source,
+        key: key, label: definition.fetch(:environment).first, value: display_value, source: result.source,
+        redacted_url: result.redacted_url?(display_value),
         environment_name: result.environment_name, environment_override: result.environment_override?,
         secret: result.secret?,
         database_value_present: database_present,
@@ -157,8 +163,8 @@ module Service
               when :boolean then value.to_s.downcase == 'true'
               else value
               end
-      Resolution.new(value: value.freeze, source: source, environment_name: environment_name,
-                     environment_override: env_override, secret: definition[:secret] == true)
+      Resolution.new(value: value.freeze, source: source, environment_name:, input_type: definition[:write],
+                     environment_override: env_override, secret: definition.fetch(:secret, false))
     end
 
     def selected_value(definition, include_secret:, stored_values:)

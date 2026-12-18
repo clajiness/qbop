@@ -63,6 +63,56 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
     expect(output.string).not_to include('private-db-basic-user', File.read(key_path), 'enc:v1:')
   end
 
+  def stub_downstream_requests
+    { opnsense_skip: false, qbit_skip: false, opnsense_interface_addr: 'https://firewall.test',
+      opnsense_alias_name: 'test_alias', opnsense_api_key: 'private-opn-key', opnsense_api_secret: 'private-opn-secret',
+      qbit_addr: 'https://qbit.test', qbit_api_key: 'private-qbit-key' }.each { |key, value| settings.set(key, value) }
+    job.send(:initialize_dependencies)
+    stub_request(:get, 'http://gluetun:8000/v1/portforward').to_return(body: '{"port":51820}')
+    @alias_read = stub_request(:get, 'https://firewall.test/api/firewall/alias/get_alias_uuid/test_alias')
+    @preferences = stub_request(:get, 'https://qbit.test/api/v2/app/preferences')
+  end
+
+  context 'downstream HTTP failures' do
+    before { stub_downstream_requests }
+
+    it 'reports OPNsense 401 and qBittorrent 403 before parsing either body and retries on the next loop' do
+      @alias_read.to_return(status: 401, body: 'private-denial')
+      @preferences.to_return(status: 403, body: 'private-denial')
+      2.times { job.send(:run_loop_iteration) }
+
+      expect(@alias_read).to have_been_requested.twice
+      expect(@preferences).to have_been_requested.twice
+      expect(output.string).to include('OPNsense has returned an error', 'HTTP 401', 'qBit has returned an error',
+                                       'HTTP 403', 'check credentials', 'end of loop')
+      expect(output.string).not_to include('invalid JSON', 'private-', 'Bearer', 'Authorization')
+      expect(Source[name: 'opnsense'].get_last_checked).to be_nil
+      expect(Source[name: 'qbit'].get_last_checked).to be_nil
+    end
+
+    it 'keeps transport exception details out of the job log' do
+      @alias_read.to_raise(Faraday::ConnectionFailed.new('https://private-user:private-pass@firewall'))
+      @preferences.to_raise(Faraday::TimeoutError.new('Bearer private-token'))
+      job.send(:run_loop_iteration)
+
+      expect(output.string).to include('connection failed', 'connection timed out', 'end of loop')
+      expect(output.string).not_to include('private-', 'Bearer')
+    end
+  end
+
+  { Net::OpenTimeout => 'connection timed out', Net::ReadTimeout => 'connection timed out',
+    Errno::ECONNREFUSED => 'connection failed' }.each do |failure, diagnostic|
+    it "reports #{failure} through the HTTP adapter without exposing transport details" do
+      stub_downstream_requests
+      @alias_read.to_raise(failure.new('private-firewall'))
+      @preferences.to_raise(failure.new('private-qbit'))
+      job.send(:run_loop_iteration)
+
+      expect(output.string.scan(diagnostic).size).to eq(2)
+      expect(output.string).not_to include('private-', 'Bearer', 'Authorization')
+    end
+  end
+
   it 'keeps the startup credential snapshot and existing client after later writes and deletes' do
     settings.set(:gluetun_api_key, 'private-original-api-key')
     allow(Service::Gluetun).to receive(:new).and_call_original

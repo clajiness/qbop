@@ -15,7 +15,6 @@ module Framework
     private_constant :SETTINGS_VALUE_UNAVAILABLE
 
     before do
-      headers 'Cache-Control' => 'no-store' if settings_request?
       unless public_asset_request? || public_authentication_request? || !web_auth_enabled?
         authentication = request.env.fetch('rodauth')
         DB[:accounts].count.zero? ? redirect('/setup') : authentication.require_authentication
@@ -25,8 +24,6 @@ module Framework
         authentication = request.env.fetch('rodauth')
         halt 403 unless authentication.scope.valid_csrf?
       end
-
-      headers 'Cache-Control' => 'no-store' if api_keys_request? || tools_request?
 
       update = Notification.select(:info, :active).where(name: 'update_available').first
       @recent_tag = update&.info
@@ -40,7 +37,6 @@ module Framework
     end
 
     get '/partials/status' do
-      headers 'Cache-Control' => 'no-store'
       load_status
       erb :_status, layout: false
     end
@@ -81,6 +77,8 @@ module Framework
       entry = settings_entry
       if entry.environment_override?
         request.session[:settings_error] = "#{entry.label} is managed by environment and cannot be edited here."
+      elsif entry.redacted_url? && params['value'].to_s.strip.empty?
+        request.session[:settings_notice] = "#{entry.label} unchanged."
       else
         changed = settings_effective_value_changed?(entry) { settings_service.set(entry.key, params['value']) }
         request.session[:settings_notice] = settings_success_message(entry, 'saved', changed: changed)
@@ -177,9 +175,9 @@ module Framework
           @wireguard_result = "updated instance #{result[:instance_name]} and peer #{result[:peer_name]}"
         rescue Service::ProtonWireguardRotation::Busy => e
           status 409
-          @wireguard_error = e.message
-        rescue Service::ProtonWireguard::ImportError, Service::ProtonWireguardRotation::Error => e
-          @wireguard_error = e.message
+          @wireguard_error = Service::IntegrationError.describe(e)
+        rescue Service::IntegrationError => e
+          @wireguard_error = Service::IntegrationError.describe(e)
         ensure
           load_wireguard_targets
         end
@@ -214,7 +212,6 @@ module Framework
     end
 
     get '/partials/logs' do
-      headers 'Cache-Control' => 'no-store'
       load_logs
       erb :_logs, layout: false
     end
@@ -226,7 +223,6 @@ module Framework
     end
 
     get '/partials/history' do
-      headers 'Cache-Control' => 'no-store'
       load_history
       erb :_history, layout: false
     end
@@ -253,29 +249,25 @@ module Framework
       @log_reverse = helpers.true?(settings_service.value(:log_reverse))
       @log_to_stdout = helpers.true?(settings_service.value(:log_to_stdout))
       @port_source_name = Service::PortSource.name(port_source: settings_service.value(:port_source))
+      @credential_masks = Service::Settings::DIAGNOSTIC_MASKS
       @gluetun_addr = helpers.redact_url_credentials(settings_service.value(:gluetun_addr))
       @gluetun_ssl_verify = settings_service.value(:gluetun_ssl_verify)
       @proton_gateway = settings_service.value(:proton_gateway)
       @opn_skip = helpers.true?(settings_service.value(:opnsense_skip))
-      @opn_interface_addr = settings_service.value(:opnsense_interface_addr)
-      @opn_api_key = '***'
-      @opn_api_secret = '***'
+      @opn_interface_addr = helpers.redact_url_credentials(settings_service.value(:opnsense_interface_addr))
       @opn_alias_name = settings_service.value(:opnsense_alias_name)
       @opn_proton_alias_name = ENV['OPN_PROTON_ALIAS_NAME']
       @opn_ssl_verify = settings_service.value(:opnsense_ssl_verify)
       @qbit_skip = helpers.true?(settings_service.value(:qbit_skip))
-      @qbit_addr = settings_service.value(:qbit_addr)
-      @qbit_api_key = '***'
-      @qbit_user = ENV['QBIT_USER']
-      @qbit_pass = '***'
+      @qbit_addr = helpers.redact_url_credentials(settings_service.value(:qbit_addr))
       @qbit_ssl_verify = settings_service.value(:qbit_ssl_verify)
       auth_config = authentication_config
       @web_auth_enabled = auth_config.web_auth_enabled?
       @oidc_enabled = auth_config.oidc_enabled?
-      @oidc_issuer = auth_config.oidc_issuer
+      @oidc_issuer = helpers.redact_url_credentials(auth_config.oidc_issuer)
       @oidc_client_id = auth_config.oidc_client_id
       @oidc_client_secret = '***'
-      @oidc_public_url = auth_config.oidc_public_url
+      @oidc_public_url = helpers.redact_url_credentials(auth_config.oidc_public_url)
       @oidc_auto_redirect = auth_config.oidc_auto_redirect?
       @local_login_enabled = auth_config.local_login_enabled?
 
@@ -391,14 +383,6 @@ module Framework
       [AuthenticationConfig::OIDC_FAILURE_PATH, AuthenticationConfig::LOGGED_OUT_PATH].include?(request.path_info)
     end
 
-    def api_keys_request?
-      request.path_info == '/api-keys' || request.path_info.start_with?('/api-keys/')
-    end
-
-    def tools_request?
-      ['/tools', '/wireguard-import', '/pubkey', '/public-ip'].include?(request.path_info)
-    end
-
     def wireguard_config_input(pasted_config)
       upload = params['wireguardfile']
       if upload.is_a?(Hash)
@@ -420,8 +404,8 @@ module Framework
       end
 
       @wireguard_targets = Service::Opnsense.new(Service::Helpers.new.wireguard_config).wireguard_targets
-    rescue Service::Opnsense::WireguardImportError => e
-      @wireguard_targets_error = e.message
+    rescue Service::IntegrationError => e
+      @wireguard_targets_error = Service::IntegrationError.describe(e)
     end
 
     def initialize_unloaded_wireguard_targets

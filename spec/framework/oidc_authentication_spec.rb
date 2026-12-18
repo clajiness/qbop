@@ -791,7 +791,9 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
     create_account
     client = OidcAuthenticationClient.new(build_full_app)
     begin_authorization(client)
-    expect(complete_authorization(client).status).to eq(302)
+    callback = complete_authorization(client)
+    expect(callback.status).to eq(302)
+    expect(callback['cache-control']).to eq('private, no-store')
     issued_key = ApiKey.issue('OIDC isolation spec')
 
     expect(client.get('/about').status).to eq(200)

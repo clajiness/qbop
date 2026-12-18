@@ -147,7 +147,50 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
     expect(response.status).to eq(302)
     expect(redirect_path(response)).to eq('/setup')
-    expect(request.get('/setup').status).to eq(200)
+    expect(response['cache-control']).to eq('private, no-store')
+    setup = request.get('/setup')
+    expect(setup.status).to eq(200)
+    expect(setup['cache-control']).to eq('private, no-store')
+  end
+
+  it 'protects browser, authentication, API and error responses across the full stack' do
+    create_account
+    ENV['OPN_SKIP'] = 'true'
+    client = ApplicationSessionClient.new(app)
+    expect(client.get('/login')['cache-control']).to eq('private, no-store')
+    expect(login(client)['cache-control']).to eq('private, no-store')
+    %w[/ /settings /account /api-keys /history /logs /about /tools].each do |path|
+      page = client.get(path)
+      expect(page.status).to eq(200)
+      expect(page['cache-control']).to eq('private, no-store')
+    end
+
+    token = ApiKey.issue('cache test').token
+    [[client.get('/api/about', bearer_auth(token)), 200], [client.get('/api/about'), 401],
+     [client.post('/api-keys', name: 'invalid csrf'), 403], [client.get('/missing'), 404]].each do |response, status|
+      expect(response.status).to eq(status)
+      expect(response['cache-control']).to eq('private, no-store')
+    end
+  end
+
+  it 'keeps compatible cache directives once without touching the streaming body' do
+    headers = { 'Cache-Control' => 'public, max-age=300, no-store, No-Cache, must-revalidate, no-transform' }.freeze
+    body = double('stream')
+    policy = Framework::CachePolicy.new(->(_env) { [200, headers, body] })
+    _, result, stream = policy.call({})
+
+    expect(result.to_h).to eq('cache-control' => 'private, no-store, no-cache, must-revalidate, no-transform')
+    expect(stream).to equal(body)
+  end
+
+  it 'leaves the cache headers of files served by Sinatra alone' do
+    request = Rack::MockRequest.new(app)
+    %w[/css/dark.css /js/vendor/htmx-2.0.10.min.js /images/dark/favicon-dark.ico
+       /images/dark/apple-touch-icon-dark.png].each do |path|
+      response = request.get(path)
+      expect(response.status).to eq(200)
+      expect(response['cache-control'].to_s).not_to include('no-store')
+    end
   end
 
   it 'creates and authenticates the administrator through the real application stack' do
@@ -209,7 +252,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     response = client.get('/events')
     expect(response.status).to eq(200)
     expect(response['content-type']).to start_with('text/event-stream')
-    expect(response['cache-control']).to eq('no-cache')
+    expect(response['cache-control']).to eq('private, no-store, no-cache')
     expect(response['x-accel-buffering']).to eq('no')
     expect(response['content-length']).to be_nil
     expect(response.body).to eq("retry: 3000\nevent: refresh\ndata: \n\n")
@@ -217,6 +260,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     %w[status history logs].each do |region|
       partial = client.get("/partials/#{region}", 'HTTP_HX_REQUEST' => 'true')
       expect(partial.status).to eq(200)
+      expect(partial['cache-control']).to eq('private, no-store')
       expect(partial['hx-redirect']).to be_nil
       expect(partial.body).not_to include('<!doctype')
     end
@@ -233,7 +277,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
         expect(response.status).to eq(204)
         expect(response['hx-redirect']).to eq('/login')
-        expect(response['cache-control']).to eq('no-store')
+        expect(response['cache-control']).to eq('private, no-store')
         expect(response['location']).to be_nil
         expect(response.body).to be_empty
       end
@@ -735,13 +779,14 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     creation = client.post(creation_path, name: 'home assistant', _csrf: csrf_token_for(page, creation_path))
     expect(creation.status).to eq(303)
     expect(redirect_path(creation)).to eq('/api-keys')
+    expect(creation['cache-control']).to eq('private, no-store')
 
     secret_page = client.get(redirect_path(creation))
     token = secret_page.body[/qbop_[0-9a-f]{64}/]
     api_key = ApiKey.first
 
     expect(secret_page.status).to eq(200)
-    expect(secret_page['cache-control']).to include('no-store')
+    expect(secret_page['cache-control']).to eq('private, no-store')
     expect(secret_page.body).to include('copy this api key now. it will not be shown again.')
     expect(token).not_to be_nil
     expect(api_key.name).to eq('home assistant')

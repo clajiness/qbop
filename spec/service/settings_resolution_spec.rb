@@ -126,6 +126,16 @@ RSpec.describe 'Additional settings resolution' do # rubocop:disable Metrics/Blo
     expect(settings.value(:qbit_addr)).to eq('unusual-manual-address')
   end
 
+  it 'redacts credential-bearing legacy database URLs in diagnostics and metadata only' do
+    address = 'https://private-user:private-pass@firewall:8443/token/private-token'
+    Setting.create(name: 'opnsense_interface_addr', value: address)
+    result = settings.resolve(:opnsense_interface_addr)
+    expect(result.value).to eq(address)
+    expect(result.to_h[:value]).to eq('https://***@firewall:8443/[redacted]')
+    expect(settings.metadata(:opnsense_interface_addr).value).to eq(result.to_h[:value])
+    expect([result, settings.all_metadata].inspect).not_to include('private-')
+  end
+
   it 'keeps legacy ENV and manually stored integration path prefixes readable' do
     { opnsense_interface_addr: ['OPN_INTERFACE_ADDR', 'https://firewall/proxy'],
       qbit_addr: ['QBIT_ADDR', 'http://qbit:8080/qbit/'] }.each do |key, (environment_name, address)|

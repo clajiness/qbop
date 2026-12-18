@@ -1,4 +1,5 @@
 require_relative 'authentication_config'
+require_relative 'cache_policy'
 
 module Framework
   # Builds qbop's Rack middleware stack around its Sinatra and Grape apps.
@@ -6,7 +7,7 @@ module Framework
     def self.build(session_secret_path: 'data/session_secret.txt', auth_config: AuthenticationConfig.new)
       session_secret = SessionSecret.load_or_create(session_secret_path)
       web = web_app(session_secret, auth_config)
-      api = API
+      api = CachePolicy.new(API)
 
       lambda do |env|
         path = env.fetch('PATH_INFO', '')
@@ -18,6 +19,7 @@ module Framework
     def self.web_app(session_secret, auth_config)
       Rack::Builder.new do
         use SessionMiddleware, secret: session_secret, force_secure: auth_config.force_secure_cookie?
+        use CachePolicy
         use Authentication, config: auth_config
         run Web
       end.to_app

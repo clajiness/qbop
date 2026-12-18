@@ -91,22 +91,22 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       expect(response_json(response)['env_variables']).to include(
         'gluetun_api_key' => '***', 'gluetun_user' => '***', 'gluetun_pass' => '***',
         'opn_api_key' => '***', 'opn_api_secret' => '***', 'qbit_api_key' => '***', 'qbit_pass' => '***',
-        'qbit_user' => nil
+        'qbit_user' => '***'
       )
       forbidden = values.values + Setting.select_map(:value) + [File.read(key_path)]
       expect(response.body).not_to include(*forbidden, 'enc:v1:', 'environment_override', '"secret"')
     end
 
-    it 'retains the historical raw ENV username field without revealing a DB username' do
+    it 'masks the username including blank ENV values and database overrides' do
       settings.set(:qbit_user, 'database-private-username')
       ENV['QBIT_USER'] = 'legacy-visible-env-user'
 
       response = api_get('/api/about')
 
-      expect(response_json(response)['env_variables']['qbit_user']).to eq('legacy-visible-env-user')
-      expect(response.body).not_to include('database-private-username')
+      expect(response_json(response)['env_variables']['qbit_user']).to eq('***')
+      expect(response.body).not_to include('database-private-username', 'legacy-visible-env-user')
       ENV['QBIT_USER'] = ''
-      expect(response_json(api_get('/api/about'))['env_variables']['qbit_user']).to eq('')
+      expect(response_json(api_get('/api/about'))['env_variables']['qbit_user']).to eq('***')
     end
 
     context 'diagnostics with unreadable credentials' do # rubocop:disable Metrics/BlockLength
@@ -651,6 +651,21 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     )
   end
 
+  it 'does not echo unknown settings or untrusted import errors' do
+    path = '/api/tools/wireguard-import'
+    config = "[Interface]\nPrivateKey = private-key-material\n[Peer]\nPresharedKey = private-preshared-key"
+    response = api_post(path, { config: config })
+    expect(response.status).to eq(422)
+    expect(response_json(response)['error']).to include('unsupported Peer setting on line')
+    expect(response.body).not_to include('private-', 'PresharedKey')
+
+    allow_any_instance_of(Service::ProtonWireguard).to receive(:import)
+      .and_raise(Service::ProtonWireguard::ImportError, 'private-exception-message')
+    rejected = api_post(path, { config: config })
+    expect(rejected.status).to eq(422)
+    expect(response_json(rejected)).to eq('error' => 'integration request failed')
+  end
+
   it 'returns conflict when another WireGuard rotation is in progress' do
     allow_any_instance_of(Service::ProtonWireguard).to receive(:import).and_return(
       instance: {}, peer: {}
@@ -658,7 +673,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     rotation = instance_double(Service::ProtonWireguardRotation)
     allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
     allow(rotation).to receive(:rotate)
-      .and_raise(Service::ProtonWireguardRotation::Busy, 'another rotation is already in progress')
+      .and_raise(Service::ProtonWireguardRotation::Busy.safe('another rotation is already in progress'))
 
     response = api_post(
       '/api/tools/wireguard-import',
@@ -676,8 +691,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     rotation = instance_double(Service::ProtonWireguardRotation)
     allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
     allow(rotation).to receive(:rotate).and_raise(
-      Service::ProtonWireguardRotation::Error,
-      'OPNsense WireGuard rotation failed: apply failed; rollback completed'
+      Service::ProtonWireguardRotation::Error.safe('rotation failed: apply failed; rollback completed')
     )
 
     response = api_post(

@@ -108,6 +108,21 @@ RSpec.describe Framework::AuthenticationConfig do # rubocop:disable Metrics/Bloc
     end
   end
 
+  %i[OIDC_ISSUER OIDC_PUBLIC_URL].each do |setting|
+    it "discards the parser cause for malformed #{setting}" do
+      options = { OIDC_ENABLED: 'true', OIDC_ISSUER: 'https://id.example.com',
+                  OIDC_PUBLIC_URL: 'https://app.example.com', OIDC_CLIENT_ID: 'qbop',
+                  OIDC_CLIENT_SECRET: 'private-client-marker' }
+      options[setting] = 'https://private-url-marker:bad password@example.test/'
+      expect { config(options) }.to raise_error(described_class::Error) do |error|
+        expect(error.message).to include(setting.to_s, 'valid URL')
+        expect(error.message).not_to include('private-url-marker', 'private-client-marker')
+        expect(error.full_message).not_to include('private-url-marker', 'private-client-marker')
+        expect(error.cause).to be_nil
+      end
+    end
+  end
+
   it 'rejects insecure, credentialed, or request-derived public URLs' do
     base = {
       OIDC_ENABLED: 'true', OIDC_ISSUER: 'https://id.example.com',
