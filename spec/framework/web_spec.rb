@@ -724,11 +724,12 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
   end
 
   it 'renders complete live pages without requiring HTMX request headers' do
+    script = JSON.parse(File.read('.github/frontend-assets.json')).fetch('htmx.org').fetch('path')
     { '/' => 'status', '/history' => 'history', '/logs' => 'logs' }.each do |path, region|
       response = web_request.get(path)
 
       expect(response.status).to eq(200)
-      expect(response.body).to include('<!doctype html>', '/js/vendor/htmx-2.0.10.min.js')
+      expect(response.body).to include('<!doctype html>', script.delete_prefix('public'))
       expect(response.body.scan('sse-connect="/events"').length).to eq(1)
       trigger = region == 'logs' ? 'sse:refresh' : "sse:#{region}_changed, sse:refresh"
       expect(response.body).to include("hx-trigger=\"#{trigger}\"")

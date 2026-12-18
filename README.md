@@ -450,6 +450,8 @@ The status panel shows OPNsense as `pending` whenever persisted apply work remai
 
 ### Live web updates
 
+qbop serves terminal.css, HTMX and its SSE extension locally. Browsers need no CDN access. See [frontend assets](docs/frontend-assets.md) for the pinned versions, verification and update procedure.
+
 Stats, history, and logs update automatically and keep your pagination and log display choices. Reconnecting fetches the latest state. An expired browser session redirects to login on the next update. Forms and direct page loads also work without JavaScript.
 
 Reload About for current uptime.

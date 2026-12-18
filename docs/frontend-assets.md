@@ -1,0 +1,48 @@
+# Frontend assets
+
+The [manifest](../.github/frontend-assets.json) records the pinned files, supported majors, upstream projects, sources, SHA-256 digests and licenses. The layout loads HTMX before its SSE extension, then terminal.css before the theme and qbop overrides. Docker copies `public/` and `licenses/` into the image. Startup and image builds use the checked-in files directly.
+
+## Verify and monitor
+
+Run from the repository root with the project's Ruby version.
+
+```sh
+ruby .github/scripts/frontend_assets.rb verify
+ruby .github/scripts/frontend_assets.rb check
+```
+
+`verify` runs offline in CI. It compares the manifest with the layout, vendor directories, licenses and file digests. This detects changes relative to a reviewed manifest. Upstream authenticity requires a separate check when importing a release. The layout and assets share an origin and release, so browser SRI would repeat pins in the same trust boundary. A party able to replace both could also replace the SRI values.
+
+`check` also reads public package metadata over HTTPS. It compares stable numeric releases within each supported major and lists higher majors separately. Review compatibility manually, especially for pre-1.0 CSS. Registry failures produce an unavailable result and a failed check. New releases appear in the summary without failing a build, opening issues or creating repeated alerts.
+
+**Actions → Upstream security rebuild** runs this read-only job daily, independently of image publication. To check manually without running image jobs, choose **Run workflow** and enable **assets_only**. The monitor uses no registry credentials and downloads no release artifacts.
+
+## Update one dependency
+
+1. Open the project's changelog or commit history from the report. Check advisories, the [SSE compatibility guidance](https://htmx.org/extensions/sse/) and license changes. Keep HTMX on 2.x.
+2. Choose the package and version explicitly. The example below reproduces the HTMX import using the public registry, Ruby and tar. For SSE use `htmx-ext-sse` and `dist/sse.js`. For CSS use `terminal.css` and `dist/terminal.min.css`.
+3. Check the archive digest before extracting any files. Compare the artifact with the independently served pinned distribution URL from the manifest, adjusted for the new version.
+
+```sh
+set -e
+pkg=htmx.org
+version=2.0.11
+file=dist/htmx.min.js
+work=$(mktemp -d)
+curl -fsSL "https://registry.npmjs.org/$pkg/$version" -o "$work/release.json"
+curl -fsSL "https://registry.npmjs.org/$pkg/-/$pkg-$version.tgz" -o "$work/release.tgz"
+ruby -rjson -ropenssl -e '
+  dist = JSON.parse(File.read(ARGV[0])).fetch("dist")
+  actual = "sha512-" + OpenSSL::Digest::SHA512.file(ARGV[1]).base64digest
+  abort "Archive mismatch" unless actual == dist.fetch("integrity")
+' "$work/release.json" "$work/release.tgz"
+tar -xOf "$work/release.tgz" "package/$file" > "$work/asset"
+tar -xOf "$work/release.tgz" package/LICENSE > "$work/LICENSE"
+curl -fsSL "https://cdn.jsdelivr.net/npm/$pkg@$version/$file" -o "$work/distribution"
+cmp "$work/asset" "$work/distribution"
+shasum -a 256 "$work/asset"
+```
+
+4. Cross-check published upstream hashes where available. The registry signs the package name, version and integrity digest. For this import, all three registry signatures verified against the [registry public keys](https://registry.npmjs.org/-/npm/v1/keys). Registry signatures attest to registry distribution. They do not establish author identity. The HTMX hash matched the official SSE instructions. Those instructions hash the **minified** extension, while qbop uses the unminified file from the same verified archive. The terminal.css file matched the former pinned unpkg response and its SHA-512 SRI value.
+5. Copy the verified artifact unchanged into the appropriate vendor directory under its new versioned filename. Check the license against `licenses/`. Update the version, source, local path and SHA-256 in the manifest and the corresponding reference in `views/layout.erb`. Remove the old file. Check for external imports, fonts, images and source maps.
+6. Run `verify`, `bundle exec rspec`, `bundle exec rubocop . .github/scripts` and `git diff --check`. In a disposable browser session check both themes, login, Settings, dashboard, logs, history pagination, live refresh and SSE reconnection. Inspect failed requests, external resources and console errors before review.

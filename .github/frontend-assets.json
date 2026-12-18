@@ -1,0 +1,32 @@
+{
+  "htmx.org": {
+    "version": "2.0.11",
+    "major": 2,
+    "path": "public/js/vendor/htmx-2.0.11.min.js",
+    "source": "https://cdn.jsdelivr.net/npm/htmx.org@2.0.11/dist/htmx.min.js",
+    "sha256": "d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717",
+    "license": "0BSD",
+    "license_file": "licenses/htmx-LICENSE",
+    "upstream": "https://github.com/bigskysoftware/htmx/blob/master/CHANGELOG.md"
+  },
+  "htmx-ext-sse": {
+    "version": "2.2.4",
+    "major": 2,
+    "path": "public/js/vendor/htmx-ext-sse-2.2.4.js",
+    "source": "https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.4/dist/sse.js",
+    "sha256": "3b5992a541619babefc4c169505af474df5c3039da51e59b96ccf9241ecd61d2",
+    "license": "0BSD",
+    "license_file": "licenses/htmx-ext-sse-LICENSE",
+    "upstream": "https://github.com/bigskysoftware/htmx-extensions/commits/main/src/sse"
+  },
+  "terminal.css": {
+    "version": "0.7.5",
+    "major": 0,
+    "path": "public/css/vendor/terminal-0.7.5.min.css",
+    "source": "https://unpkg.com/terminal.css@0.7.5/dist/terminal.min.css",
+    "sha256": "5e3a1e0d71b3deab543d4d260183b4c6e08eabb58a3800ba90a7e3c0a9d60146",
+    "license": "MIT",
+    "license_file": "licenses/terminal.css-LICENSE",
+    "upstream": "https://github.com/Gioni06/terminal.css/blob/HEAD/CHANGELOG.md"
+  }
+}

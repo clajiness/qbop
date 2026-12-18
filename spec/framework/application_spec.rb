@@ -185,7 +185,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
   it 'leaves the cache headers of files served by Sinatra alone' do
     request = Rack::MockRequest.new(app)
-    %w[/css/dark.css /js/vendor/htmx-2.0.10.min.js /images/dark/favicon-dark.ico
+    %w[/css/dark.css /images/dark/favicon-dark.ico
        /images/dark/apple-touch-icon-dark.png].each do |path|
       response = request.get(path)
       expect(response.status).to eq(200)
@@ -301,14 +301,27 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(client.get('/events')['location']).to eq('/login')
   end
 
-  it 'serves vendored scripts before login without making live routes public' do
+  it 'serves every script and stylesheet before login without making live routes public' do
     request = Rack::MockRequest.new(app)
-    %w[htmx-2.0.10.min.js htmx-ext-sse-2.2.4.js].each do |file|
-      response = request.get("/js/vendor/#{file}")
+    Dir['public/{js,css}/**/*.{css,js}'].each do |file|
+      response = request.get(file.delete_prefix('public'))
       expect(response.status).to eq(200)
-      expect(response['content-type']).to include('javascript')
+      expect(response['content-type']).to include(file.end_with?('.js') ? 'javascript' : 'text/css')
+      expect(response['cache-control'].to_s).not_to include('no-store')
+      expect(response.body.b).to eq(File.binread(file))
     end
     expect(redirect_path(request.get('/events'))).to eq('/setup')
+  end
+
+  it 'loads the pinned scripts with restricted HTMX settings and applies theme overrides after terminal.css' do
+    assets = JSON.parse(File.read('.github/frontend-assets.json'))
+    paths = assets.transform_values { |asset| asset.fetch('path').delete_prefix('public') }
+    page = Rack::MockRequest.new(app).get('/setup').body
+    expect(page.scan(/<script src="([^"]+)" defer>/).flatten).to eq(paths.values_at('htmx.org', 'htmx-ext-sse'))
+    config = JSON.parse(page[/name="htmx-config" content='([^']+)'/, 1])
+    expect(config).to include('allowEval' => false, 'allowScriptTags' => false, 'selfRequestsOnly' => true)
+    expect(page.scan(/rel="stylesheet" href="([^"]+)"/).flatten)
+      .to eq([paths.fetch('terminal.css'), '/css/dark.css', '/css/navigation.css'])
   end
 
   it 'provides a minimal account page only to authenticated users' do
