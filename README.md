@@ -21,6 +21,7 @@ See [Quick Start](#quick-start) for a new installation or [Updating qbop](#updat
 - [Updating qbop](#updating-qbop)
 - [Configuration](#configuration)
 - [Integration setup](#integration-setup)
+  - [OPNsense API permissions](#opnsense-api-permissions)
 - [Authentication](#authentication)
 - [ProtonVPN WireGuard importer](#protonvpn-wireguard-importer)
 - [API](#api)
@@ -174,7 +175,7 @@ These settings apply only when `PORT_SOURCE=gluetun`.
 | `OPN_API_SECRET` | | OPNsense API Secret |
 | `OPN_ALIAS_NAME` | | Preferred firewall alias used for the selected source's forwarded port. A populated value takes precedence over `OPN_PROTON_ALIAS_NAME`. For example, `vpn_forwarded_port`. |
 | `OPN_PROTON_ALIAS_NAME` | | Supported backwards-compatible fallback when `OPN_ALIAS_NAME` is unset, empty, or whitespace-only. Existing configurations continue working. |
-| `OPN_SSL_VERIFY` | `false` | [`true`/`false`] Verify OPNsense TLS certificates. Defaults to `false` for self-signed/private deployments. |
+| `OPN_SSL_VERIFY` | `false` | [`true`/`false`] Verify the OPNsense TLS certificate. Set to `true` for HTTPS with a trusted certificate. |
 
 The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/about` returns it as `opn_alias_name`. The existing `opn_proton_alias_name` API field continues showing the configured legacy value.
 
@@ -216,9 +217,37 @@ The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/ab
 
 Route qbop through ProtonVPN so it can reach `PROTON_GATEWAY` and request a forwarded port. Generate ProtonVPN WireGuard configurations with NAT-PMP (Port Forwarding) enabled and Moderate NAT disabled.
 
-For OPNsense, follow its [WireGuard selective-routing guide](https://docs.opnsense.org/manual/how-tos/wireguard-selective-routing.html) and [API setup guide](https://docs.opnsense.org/development/how-tos/api.html). Save the OPNsense address and API credentials, set `OPN_ALIAS_NAME` to the forwarded-port firewall alias, and restart qbop.
+For OPNsense, follow its [WireGuard selective-routing guide](https://docs.opnsense.org/manual/how-tos/wireguard-selective-routing.html). To rotate an existing tunnel using a new ProtonVPN configuration, see the [WireGuard importer](#protonvpn-wireguard-importer).
 
-To rotate an existing tunnel using a new ProtonVPN configuration, see the [WireGuard importer](#protonvpn-wireguard-importer).
+### OPNsense API permissions
+
+One dedicated OPNsense user and API key can support both features. Grant only **Firewall: Alias: Edit** for port synchronization, or both privileges if you also use the importer. qbop does not need **All pages**.
+
+| Feature | Required OPNsense privilege | Privilege ID |
+| :--- | :--- | :--- |
+| Automatic port synchronization | Firewall: Alias: Edit | [`page-firewall-alias-edit`](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Core/ACL/ACL.xml) |
+| WireGuard configuration importer | VPN: WireGuard: Configuration | [`page-wireguard-config`](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Wireguard/ACL/ACL.xml) |
+
+qbop uses the [firewall API](https://docs.opnsense.org/development/api/core/firewall.html) to find, read, update and apply the alias. The [WireGuard API](https://docs.opnsense.org/development/api/core/wireguard.html) calls for discovery, configuration changes, reconfiguration, runtime checks and rollback all use the same WireGuard privilege.
+
+**Protect the key and secret.** These privileges also allow changes to other firewall aliases and other WireGuard instances and peers. Each API key inherits its owner's effective privileges. Separate keys for the same user cannot limit access by feature.
+
+#### Create a dedicated account
+
+1. In **System → Access → Users**, click **+** to add `svc_qbop`. Select **Scrambled Password** to discourage interactive login. Keep the account enabled, leave **Login shell** unset and **Authorized Keys** empty, and do not join any administrator groups.
+2. Assign only the required **Privileges** from the table and save. For optional source restrictions, leave the user's privileges empty and grant them through a dedicated group under **System → Access → Groups**. Add `svc_qbop` to that group and limit [Source Networks](https://docs.opnsense.org/manual/users.html) to qbop's source network as seen by OPNsense.
+3. On the `svc_qbop` row in **Users**, click **Create and download API key for this user**. Store the [key and secret](https://docs.opnsense.org/manual/how-tos/user-local.html#creating-and-maintaining-api-keys) securely. OPNsense provides the secret only once.
+4. In qbop **Settings** or Compose, set `OPN_INTERFACE_ADDR` to the OPNsense HTTPS URL and `OPN_ALIAS_NAME` to the forwarded-port firewall alias. Enter the downloaded `key` and `secret` as `OPN_API_KEY` and `OPN_API_SECRET`.
+5. Set `OPN_SSL_VERIFY=true` to verify the HTTPS certificate. It must match the URL hostname. For a self-signed certificate or private CA, first add the certificate or issuing CA to the qbop container's trust store. The default (`false`) skips verification.
+6. Restart qbop with `docker compose restart qbop` so the background job loads the settings. If you changed Compose environment variables, use `docker compose up -d --force-recreate qbop` instead.
+
+#### Replacing an administrator's API key
+
+Keep your existing qbop installation, firewall aliases, NAT rules and WireGuard configuration.
+
+1. Follow the steps above to create the account, generate a new key, replace both credentials and restart qbop.
+2. Confirm that qbop synchronizes the forwarded port. If you use the importer, check that `/tools` lists the expected instance and peer, then verify the next planned import succeeds.
+3. After confirming successful operation, remove the old key from **System → Access → Users → ApiKeys** only if no other application uses it.
 
 ### Gluetun
 
@@ -344,7 +373,7 @@ Use `/tools` to import a ProtonVPN `.conf` file when rotating an existing OPNsen
 
 - Generate the ProtonVPN configuration as described in [Integration setup](#protonvpn-and-opnsense).
 - Both the selected instance and peer must be enabled and dedicated to each other, with no other peer or instance associations.
-- The configured OPNsense API key needs the **VPN: WireGuard: Configuration** privilege in addition to the permissions used by the firewall-alias integration.
+- Grant the dedicated user both [OPNsense API permissions](#opnsense-api-permissions).
 
 Select the associated instance and peer, then upload or paste the configuration. qbop does not log, persist, or return uploaded and pasted configurations.
 
