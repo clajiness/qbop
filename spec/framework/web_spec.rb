@@ -355,6 +355,41 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.body).not_to include('http-equiv="refresh"', 'auto-refresh', 'name="refresh"')
   end
 
+  it 'encodes build and release text separately from GitHub path components' do
+    value = %q(v1/a?b&c" hx-get="/example"><em>')
+    ENV['VERSION'] = 'v2.6.0'
+    ENV['COMMIT_SHA'] = ENV['BUILD_DATE'] = value
+    Notification.create(name: 'update_available', info: value, active: true)
+    about = web_request.get('/about').body
+    tag = "https://github.com/clajiness/qbop/releases/tag/#{URI.encode_uri_component(value)}"
+    expect(about.scan(tag).size).to eq(2)
+    expect(about).to include("/commit/#{URI.encode_uri_component(value)}", "built: #{Rack::Utils.escape_html(value)}")
+    expect(about).not_to include(value, 'hx-get="/example"', '&amp;amp;')
+    ENV['VERSION'] = value
+    expect(web_request.get('/about').body).to include("#{Rack::Utils.escape_html(value)}<br>")
+  end
+
+  it 'escapes source names in the dashboard, live partials and history without escaping markup' do
+    value = '<b hx-get="/example">A & B</b>'
+    allow(Service::PortSource).to receive(:name).and_return(value)
+    DB[:port_transitions].insert(source_name: value, new_port: 12_345, detected_at: Time.now)
+    %w[/ /partials/status /history /partials/history].each do |path|
+      page = web_request.get(path).body
+      expect(page).to include(Rack::Utils.escape_html(value))
+      expect(page).not_to include(value, '&amp;amp;')
+      expect(page).to include('<span class="red-dot"></span>') unless path.include?('history')
+    end
+  end
+
+  it 'escapes WireGuard options as text and quoted attributes' do
+    value = 'A & B" hx-get="/example"><em>'
+    targets = { instances: [{ uuid: value, name: value, interface: 'wg0' }], peers: [{ uuid: value, name: value }] }
+    allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_return(targets)
+    page = web_request.get('/tools').body
+    expect(page.scan(Rack::Utils.escape_html(value)).size).to eq(4)
+    expect(page).not_to include(value, 'hx-get="/example"', '&amp;amp;')
+  end
+
   it 'renders update notification details when present' do
     ENV['VERSION'] = 'v2.6.0'
     Notification.create(name: 'update_available', info: 'v2.7.0', active: true)
@@ -770,6 +805,9 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(log_region).to include('hx-trigger="sse:refresh"')
     expect(log_region).not_to include('delay:', 'throttle:')
     expect(page.body).to include('&lt;script&gt;alert(1)&lt;/script&gt;')
+    live = web_request.get('/partials/logs?lines=500&direction=desc')
+    expect(live.body).to include('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(live.body).not_to include('<script>', '&amp;lt;')
     expect(page.body.index('<form')).to be < page.body.index('id="logs"')
 
     allow_any_instance_of(Service::Helpers).to receive(:log_lines_to_a).with(500, false).and_return(['oldest'])

@@ -1,5 +1,6 @@
 require_relative 'authentication_config'
 require_relative 'cache_policy'
+require_relative 'security_headers'
 
 module Framework
   # Builds qbop's Rack middleware stack around its Sinatra and Grape apps.
@@ -9,11 +10,12 @@ module Framework
       web = web_app(session_secret, auth_config)
       api = CachePolicy.new(API)
 
-      lambda do |env|
+      router = lambda do |env|
         path = env.fetch('PATH_INFO', '')
         app = path == '/api' || path.start_with?('/api/') ? api : web
         app.call(env)
       end
+      SecurityHeaders.new(router, auth_config: auth_config)
     end
 
     def self.web_app(session_secret, auth_config)

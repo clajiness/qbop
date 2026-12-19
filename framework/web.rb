@@ -10,6 +10,8 @@ require_relative '../service/synchronization_configuration'
 module Framework
   # The Web class is a Sinatra application that provides qbop's web UI routes.
   class Web < Sinatra::Application # rubocop:disable Metrics/ClassLength
+    mime_type :webmanifest, 'application/manifest+json'
+
     WIREGUARD_IMPORT_UNAVAILABLE = 'proton wireguard import requires opnsense integration.'.freeze
     SETTINGS_VALUE_UNAVAILABLE = Object.new.freeze
     private_constant :SETTINGS_VALUE_UNAVAILABLE
@@ -277,6 +279,10 @@ module Framework
     end
 
     private
+
+    def h(value)
+      Rack::Utils.escape_html(value)
+    end
 
     def settings_service
       @settings_service ||= Service::Settings.new

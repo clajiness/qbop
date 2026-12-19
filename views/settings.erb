@@ -7,30 +7,30 @@
 <p>Settings marked <strong>Restart required</strong> take effect after restarting qbop. Theme and log viewer preferences apply without a restart.</p>
 
 <% if @settings_notice %>
-<div class="terminal-alert terminal-alert-primary" role="status"><%= Rack::Utils.escape_html(@settings_notice) %></div>
+<div class="terminal-alert terminal-alert-primary" role="status"><%= h(@settings_notice) %></div>
 <% end %>
 <% if @settings_error %>
-<div class="terminal-alert terminal-alert-error" role="alert"><%= Rack::Utils.escape_html(@settings_error) %></div>
+<div class="terminal-alert terminal-alert-error" role="alert"><%= h(@settings_error) %></div>
 <% end %>
 
 <% @settings_sections.each do |section, entries| %>
 <details class="settings-section">
   <summary class="settings-section-summary">
-    <span><%= Rack::Utils.escape_html(section) %></span>
+    <span><%= h(section) %></span>
     <span class="settings-section-count">(<%= entries.size %>)</span>
   </summary>
   <% entries.each do |entry| %>
   <fieldset class="setting-card form-group" id="setting-card-<%= entry.key %>">
-    <legend><%= Rack::Utils.escape_html(entry.label) %></legend>
+    <legend><%= h(entry.label) %></legend>
     <p class="setting-meta">
       <% if entry.environment_override? %>
-      <strong>Managed by environment: <%= Rack::Utils.escape_html(entry.environment_name) %></strong>
+      <strong>Managed by environment: <%= h(entry.environment_name) %></strong>
       <% else %>
-      <strong><%= Rack::Utils.escape_html(entry.source_label) %></strong>
+      <strong><%= h(entry.source_label) %></strong>
       <% end %>
       <% if entry.restart_required? %><span class="setting-restart"><span aria-hidden="true"> · </span>Restart required</span><% end %>
     </p>
-    <p class="setting-description" id="setting-help-<%= entry.key %>"><%= Rack::Utils.escape_html(entry.description) %></p>
+    <p class="setting-description" id="setting-help-<%= entry.key %>"><%= h(entry.description) %></p>
     <% if entry.environment_override? && entry.database_value_present? %>
     <p class="setting-note">A qbop override is also stored but is currently inactive.</p>
     <% end %>
@@ -38,7 +38,7 @@
     <p class="terminal-alert terminal-alert-error">PORT_SOURCE must be proton or gluetun. Update the environment if it manages this setting.</p>
     <% end %>
     <% if entry.redacted_url? || (entry.environment_override? && !entry.secret? && !entry.unset?) %>
-    <p class="setting-note">Current value: <code class="setting-current-value"><%= Rack::Utils.escape_html(entry.display_value) %></code></p>
+    <p class="setting-note">Current value: <code class="setting-current-value"><%= h(entry.display_value) %></code></p>
     <% end %>
 
     <% if entry.redacted_url? && !entry.environment_override? %>
@@ -50,7 +50,7 @@
         <% if entry.redacted_url? %>
         <label for="setting-<%= entry.key %>">Replacement URL</label>
         <% else %>
-        <label for="setting-<%= entry.key %>"<%= ' class="setting-label-hidden"' unless entry.secret? %>><%= Rack::Utils.escape_html(entry.secret? ? (entry.source == :database ? 'Replacement credential' : 'New credential') : entry.label) %></label>
+        <label for="setting-<%= entry.key %>"<%= ' class="setting-label-hidden"' unless entry.secret? %>><%= h(entry.secret? ? (entry.source == :database ? 'Replacement credential' : 'New credential') : entry.label) %></label>
         <% end %>
         <%= erb :_setting_input, locals: { entry: entry }, layout: false %>
       </div>

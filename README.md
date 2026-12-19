@@ -204,6 +204,7 @@ The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/ab
 | `OIDC_CLIENT_SECRET` | | Confidential OIDC client secret. Required when OIDC and browser authentication are enabled. |
 | `OIDC_PUBLIC_URL` | | Externally reachable qbop origin, such as `https://qbop.example.com`, without a path. Used for fixed callback URLs and required when OIDC and browser authentication are enabled. |
 | `OIDC_AUTO_REDIRECT` | `false` | Automatically submit the CSRF-protected OIDC sign-in form at `/login` when local login is disabled. Requires `OIDC_ENABLED=true` when browser authentication is enabled. |
+| `CSP_MODE` | `enforce` | Apply the [browser security policy](#browser-security-and-reverse-proxies) or use `report-only` for compatibility testing. Other values prevent startup. |
 
 #### Logging settings
 
@@ -307,7 +308,9 @@ environment:
 
 Set `OIDC_PUBLIC_URL` to qbop's external origin; qbop does not infer it from proxy headers. Only loopback development origins may use HTTP. The issuer must use HTTPS and serve its discovery document without redirects.
 
-Discovered authorization, token, userinfo, JWKS, and logout endpoints must use HTTPS; qbop rejects URLs with credentials or fragments. These endpoints may use different HTTPS hosts.
+Use the provider's exact issuer URL, including any tenant path. Prefer a DNS hostname. IPv4 and bracketed IPv6 literals such as `https://[2001:db8::1]:8443/tenant` also work with a certificate valid for that address. Keep local recovery enabled until you have tested sign-in and sign-out through your proxy. See [browser security](#browser-security-and-reverse-proxies) for IP issuer requirements.
+
+Discovered authorization, token, userinfo, JWKS, and logout endpoints must use HTTPS. qbop rejects URLs with credentials or fragments. Back-channel endpoints can use different HTTPS hosts. Use the issuer origin for browser authorization and logout.
 
 #### Identity linking
 
@@ -455,6 +458,20 @@ qbop serves terminal.css, HTMX and its SSE extension locally. Browsers need no C
 Stats, history, and logs update automatically and keep your pagination and log display choices. Reconnecting fetches the latest state. An expired browser session redirects to login on the next update. Forms and direct page loads also work without JavaScript.
 
 Reload About for current uptime.
+
+### Browser security and reverse proxies
+
+Keep `CSP_MODE=enforce` in production. qbop restricts scripts, styles, fonts, manifests and live connections to its own origin. It allows embedded data images for terminal.css. Inline scripts, inline styles, JavaScript evaluation, plugins, frames, workers and base URL overrides are blocked. HTMX does not save HTML history snapshots. The browser manages its own back-forward cache separately.
+
+Forms submit locally. For a DNS-based OIDC issuer, `form-action` also allows its HTTPS origin because browsers can check redirects after sign-in and sign-out. Check that the provider's authorization and logout endpoints use the issuer's host and port. Cross-origin redirects can be blocked.
+
+For IP issuers, qbop keeps `form-action 'self'`. Browsers handle IP addresses in CSP inconsistently. After a browser sign-in or sign-out POST, qbop uses an immediate HTTP `Refresh` to the provider only for an exact issuer-origin match. Preserve that header at the proxy and exclude its value from logs, just like `Location`. If navigation stalls, check for blocked automatic redirects, verify the provider endpoints, and use [local recovery](#local-login-and-automatic-redirect) if needed. Changing the issuer changes the identity used for account linking.
+
+qbop also sends `nosniff`, denies iframe embedding (including dashboard panels), and disables camera, microphone, geolocation, payment and USB where supported. HTML pages use `Referrer-Policy: same-origin` so form submissions retain the Origin required by Rack. Redirects and non-HTML responses use `no-referrer`.
+
+For Nginx Proxy Manager, Cloudflare Tunnel or another proxy, expose qbop at the origin root, preserve the public host and scheme, and overwrite untrusted forwarded headers. Keep HSTS at the HTTPS terminator. Direct HTTP still works. Preserve response headers and keep buffering and caching off for `/events`. Multiple enforced CSPs all apply, so check for extra proxy policies or injected scripts.
+
+To diagnose a deployment, temporarily set `CSP_MODE=report-only` and restart. Inspect the browser console for the blocked resource and directive, then compare the response headers at qbop and the proxy. Test sign-in, sign-out, settings and live updates. Only qbop's CSP switches to reporting. Other headers remain active, and qbop sends no reports to a collector. Fix the provider URLs or proxy configuration, restore `enforce` and restart.
 
 ### Query Parameters
 

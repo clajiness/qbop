@@ -120,11 +120,21 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     URI(response['location']).path
   end
 
+  def expect_security_headers(response, referrer: 'no-referrer')
+    expect(response.headers).to include(
+      'content-security-policy' => Framework::SecurityHeaders::POLICY,
+      'x-content-type-options' => 'nosniff', 'x-frame-options' => 'DENY',
+      'referrer-policy' => referrer,
+      'permissions-policy' => 'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+    )
+    expect(response.headers.keys).not_to include('content-security-policy-report-only', 'x-xss-protection')
+  end
+
   around do |example|
     keys = %w[
       WEB_AUTH_ENABLED BASIC_AUTH_ENABLED BASIC_AUTH_USER BASIC_AUTH_PASS
       OIDC_ENABLED OIDC_AUTO_REDIRECT LOCAL_LOGIN_ENABLED OIDC_ISSUER
-      OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_PUBLIC_URL OPN_SKIP
+      OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_PUBLIC_URL OPN_SKIP CSP_MODE
     ]
     original_env = keys.to_h { |key| [key, ENV[key]] }
     keys.each { |key| ENV.delete(key) }
@@ -146,10 +156,12 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     response = request.get('/')
 
     expect(response.status).to eq(302)
+    expect_security_headers(response)
     expect(redirect_path(response)).to eq('/setup')
     expect(response['cache-control']).to eq('private, no-store')
     setup = request.get('/setup')
     expect(setup.status).to eq(200)
+    expect_security_headers(setup, referrer: 'same-origin')
     expect(setup['cache-control']).to eq('private, no-store')
   end
 
@@ -157,11 +169,17 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     create_account
     ENV['OPN_SKIP'] = 'true'
     client = ApplicationSessionClient.new(app)
-    expect(client.get('/login')['cache-control']).to eq('private, no-store')
-    expect(login(client)['cache-control']).to eq('private, no-store')
+    login_page = client.get('/login')
+    expect_security_headers(login_page, referrer: 'same-origin')
+    expect(login_page['cache-control']).to eq('private, no-store')
+    redirect = login(client)
+    expect_security_headers(redirect)
+    expect(redirect['cache-control']).to eq('private, no-store')
     %w[/ /settings /account /api-keys /history /logs /about /tools].each do |path|
       page = client.get(path)
       expect(page.status).to eq(200)
+      expect_security_headers(page, referrer: 'same-origin')
+      expect(page.body).not_to match(/<style\b|<script\b(?! src=)|\s(?:style|on\w+)=/i)
       expect(page['cache-control']).to eq('private, no-store')
     end
 
@@ -169,8 +187,69 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     [[client.get('/api/about', bearer_auth(token)), 200], [client.get('/api/about'), 401],
      [client.post('/api-keys', name: 'invalid csrf'), 403], [client.get('/missing'), 404]].each do |response, status|
       expect(response.status).to eq(status)
+      expect_security_headers(response, referrer: [403, 404].include?(status) ? 'same-origin' : 'no-referrer')
       expect(response['cache-control']).to eq('private, no-store')
     end
+  end
+
+  it 'switches only CSP to reporting and rejects unknown modes at startup' do
+    ENV['CSP_MODE'] = 'report-only'
+    response = Rack::MockRequest.new(app).get('/setup')
+    expect(response['content-security-policy-report-only']).to eq(Framework::SecurityHeaders::POLICY)
+    expect(response['content-security-policy']).to be_nil
+    expect(response['x-frame-options']).to eq('DENY')
+    expect(response['cache-control']).to eq('private, no-store')
+
+    ENV['CSP_MODE'] = 'disabled'
+    expect { app }.to raise_error(ArgumentError, /CSP_MODE must be enforce or report-only/)
+  end
+
+  it 'restricts browser resources to local assets and embedded images without OIDC' do
+    ENV['OIDC_ISSUER'] = 'https://inactive.example.org'
+    response = Rack::MockRequest.new(app).get('/setup')
+    expect(response['content-security-policy'].split('; ')).to contain_exactly(
+      "default-src 'self'", "script-src 'self'", "script-src-attr 'none'", "style-src 'self'",
+      "style-src-attr 'none'", "img-src 'self' data:", "font-src 'self'", "connect-src 'self'",
+      "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
+      "manifest-src 'self'", "frame-src 'none'", "worker-src 'none'"
+    )
+  end
+
+  it 'compares the complete HTML media type case-insensitively for form origin checks' do
+    downstream = ->(env) { [200, { 'Content-Type' => env.fetch('type') }, []] }
+    policy = Framework::SecurityHeaders.new(downstream, auth_config: Framework::AuthenticationConfig.new)
+    html = policy.call('type' => 'Text/HTML ; charset=utf-8')
+    other = policy.call('type' => 'text/html-extra')
+    expect(html[1]['referrer-policy']).to eq('same-origin')
+    expect(other[1]['referrer-policy']).to eq('no-referrer')
+  end
+
+  it 'normalizes existing security headers without consuming a stream or changing unrelated headers' do
+    body = double('stream')
+    headers = { 'X-Frame-Options' => 'SAMEORIGIN', 'X-Content-Type-Options' => 'nosniff',
+                'Cache-Control' => 'no-cache', 'X-Accel-Buffering' => 'no' }.freeze
+    policy = Framework::SecurityHeaders.new(->(_env) { [200, headers, body] },
+                                            auth_config: Framework::AuthenticationConfig.new)
+    _, result, stream = policy.call({})
+    expect(result.to_h).to include(
+      'x-frame-options' => 'DENY', 'cache-control' => 'no-cache', 'x-accel-buffering' => 'no'
+    )
+    expect(result.keys.map(&:downcase).uniq.size).to eq(result.size)
+    expect(stream).to equal(body)
+  end
+
+  it 'serves local manifests with a JSON MIME type and the HTMX indicator styles without login' do
+    request = Rack::MockRequest.new(app)
+    %w[light dark].each do |theme|
+      manifest = request.get("/images/#{theme}/site.webmanifest")
+      expect_security_headers(manifest)
+      expect(manifest['content-type']).to start_with('application/manifest+json')
+      expect(JSON.parse(manifest.body).fetch('icons')).not_to be_empty
+    end
+    css = request.get('/css/navigation.css')
+    expect_security_headers(css)
+    expect(css.body).to include('.htmx-indicator {', '.htmx-request .htmx-indicator,', '.htmx-request.htmx-indicator {')
+    expect(css.body).to include('visibility: hidden', 'visibility: visible', 'transition: opacity 200ms ease-in')
   end
 
   it 'keeps compatible cache directives once without touching the streaming body' do
@@ -251,6 +330,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
     response = client.get('/events')
     expect(response.status).to eq(200)
+    expect_security_headers(response)
     expect(response['content-type']).to start_with('text/event-stream')
     expect(response['cache-control']).to eq('private, no-store, no-cache')
     expect(response['x-accel-buffering']).to eq('no')
@@ -260,6 +340,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     %w[status history logs].each do |region|
       partial = client.get("/partials/#{region}", 'HTTP_HX_REQUEST' => 'true')
       expect(partial.status).to eq(200)
+      expect_security_headers(partial, referrer: 'same-origin')
       expect(partial['cache-control']).to eq('private, no-store')
       expect(partial['hx-redirect']).to be_nil
       expect(partial.body).not_to include('<!doctype')
@@ -276,6 +357,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
         response = client.get(path, headers.merge('HTTP_HX_REQUEST' => 'true'))
 
         expect(response.status).to eq(204)
+        expect_security_headers(response)
         expect(response['hx-redirect']).to eq('/login')
         expect(response['cache-control']).to eq('private, no-store')
         expect(response['location']).to be_nil
@@ -320,6 +402,8 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(page.scan(/<script src="([^"]+)" defer>/).flatten).to eq(paths.values_at('htmx.org', 'htmx-ext-sse'))
     config = JSON.parse(page[/name="htmx-config" content='([^']+)'/, 1])
     expect(config).to include('allowEval' => false, 'allowScriptTags' => false, 'selfRequestsOnly' => true)
+    expect(config).to include('historyCacheSize' => 0, 'includeIndicatorStyles' => false)
+    expect(page).not_to match(/<style\b|<script\b(?! src=)|\s(?:style|on\w+)=/i)
     expect(page.scan(/rel="stylesheet" href="([^"]+)"/).flatten)
       .to eq([paths.fetch('terminal.css'), '/css/dark.css', '/css/navigation.css'])
   end

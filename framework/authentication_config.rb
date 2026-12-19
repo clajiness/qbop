@@ -1,3 +1,4 @@
+require 'ipaddr'
 require 'uri'
 
 module Framework
@@ -9,7 +10,7 @@ module Framework
     OIDC_FAILURE_PATH = '/oidc/error'.freeze
     LOGGED_OUT_PATH = '/logged-out'.freeze
 
-    attr_reader :oidc_issuer, :oidc_client_id, :oidc_client_secret, :oidc_public_url
+    attr_reader :oidc_issuer, :oidc_issuer_origin, :oidc_client_id, :oidc_client_secret, :oidc_public_url
 
     def initialize(env = ENV)
       @web_auth_enabled = boolean_setting(env, 'WEB_AUTH_ENABLED', true)
@@ -26,19 +27,17 @@ module Framework
 
     def oidc_active? = web_auth_enabled? && oidc_enabled?
 
+    def oidc_ip_issuer? = @oidc_ip_issuer == true
+
     def oidc_auto_redirect? = @oidc_auto_redirect
 
     def oidc_auto_redirect_active? = oidc_auto_redirect? && !local_login_enabled?
 
     def local_login_enabled? = @local_login_enabled
 
-    def oidc_callback_url
-      "#{oidc_public_url}#{OIDC_CALLBACK_PATH}"
-    end
+    def oidc_callback_url = "#{oidc_public_url}#{OIDC_CALLBACK_PATH}"
 
-    def oidc_logout_callback_url
-      "#{oidc_public_url}#{LOGGED_OUT_PATH}"
-    end
+    def oidc_logout_callback_url = "#{oidc_public_url}#{LOGGED_OUT_PATH}"
 
     def force_secure_cookie?
       oidc_active? && URI.parse(oidc_public_url).scheme == 'https'
@@ -90,9 +89,25 @@ module Framework
         raise Error, "#{name} must be an HTTPS URL without credentials, query, or fragment"
       end
 
+      validate_issuer_origin!(uri) if name == 'OIDC_ISSUER'
       @oidc_public_url = value.delete_suffix('/') if name == 'OIDC_PUBLIC_URL'
     rescue URI::Error, EncodingError
       raise Error, "#{name} must be a valid URL", cause: nil
+    end
+
+    # Keep the discovery issuer unchanged. Only its origin is used for browser navigation.
+    def validate_issuer_origin!(uri)
+      raise Error, 'OIDC_ISSUER port must be between 1 and 65535' unless uri.port.between?(1, 65_535)
+
+      @oidc_ip_issuer = uri.host.start_with?('[') || uri.host.match?(/\A[\d.]+\z/)
+      if oidc_ip_issuer?
+        IPAddr.new(uri.hostname)
+      elsif !uri.host.match?(/\A[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?\z/i)
+        raise Error, 'OIDC_ISSUER must use a DNS hostname or IP address without wildcards'
+      end
+      @oidc_issuer_origin = uri.origin
+    rescue IPAddr::InvalidAddressError
+      raise Error, 'OIDC_ISSUER must use a valid IPv4 address or bracketed IPv6 address', cause: nil
     end
 
     def valid_url?(uri, origin_only:, allow_loopback_http:)
@@ -100,13 +115,9 @@ module Framework
         secure_url?(uri, allow_loopback_http)
     end
 
-    def http_url?(uri)
-      %w[http https].include?(uri.scheme) && !uri.host.to_s.empty?
-    end
+    def http_url?(uri) = %w[http https].include?(uri.scheme) && !uri.host.to_s.empty?
 
-    def clean_url?(uri)
-      !uri.userinfo && !uri.query && !uri.fragment
-    end
+    def clean_url?(uri) = !uri.userinfo && !uri.query && !uri.fragment
 
     def valid_path?(uri, origin_only)
       !origin_only || uri.path.empty? || uri.path == '/'

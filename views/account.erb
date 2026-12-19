@@ -4,12 +4,12 @@
 <h4><em>account</em></h4>
 
 <% if @account_notice %>
-<div class="terminal-alert terminal-alert-primary" role="status"><%= Rack::Utils.escape_html(@account_notice) %></div>
+<div class="terminal-alert terminal-alert-primary" role="status"><%= h(@account_notice) %></div>
 <br>
 <% end %>
 
 <% if @account_error %>
-<div class="terminal-alert terminal-alert-error" role="alert"><%= Rack::Utils.escape_html(@account_error) %></div>
+<div class="terminal-alert terminal-alert-error" role="alert"><%= h(@account_error) %></div>
 <br>
 <% end %>
 
@@ -17,7 +17,7 @@
 <form action="/account/change-email" method="post">
   <fieldset>
     <legend>change email</legend>
-    <p>current email: <%= Rack::Utils.escape_html(@account_email) %></p>
+    <p>current email: <%= h(@account_email) %></p>
     <%= authentication.change_login_additional_form_tags %>
     <%= authentication.csrf_tag('/account/change-email') %>
     <div class="form-group">

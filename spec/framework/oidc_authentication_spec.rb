@@ -130,10 +130,11 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
     CGI.unescapeHTML(response.body.match(/name="_csrf" value="([^"]+)"/)[1])
   end
 
-  def discovery_document(end_session_endpoint: "#{OIDC_SPEC_ISSUER}/end-session") # rubocop:disable Metrics/MethodLength
+  def discovery_document(browser_origin: OIDC_SPEC_ISSUER, # rubocop:disable Metrics/MethodLength
+                         end_session_endpoint: "#{browser_origin}/end-session")
     {
       issuer: OIDC_SPEC_ISSUER,
-      authorization_endpoint: "#{OIDC_SPEC_ISSUER}/authorize",
+      authorization_endpoint: "#{browser_origin}/authorize",
       token_endpoint: "#{OIDC_SPEC_ISSUER}/token",
       userinfo_endpoint: "#{OIDC_SPEC_ISSUER}/userinfo",
       jwks_uri: "#{OIDC_SPEC_ISSUER}/jwks",
@@ -148,11 +149,11 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
 
   # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
   def stub_provider(claims: {}, signing_key: @signing_key, signing_algorithm: :RS256,
-                    end_session_endpoint: "#{OIDC_SPEC_ISSUER}/end-session", include_id_token: true)
+                    discovery: discovery_document, include_id_token: true)
     stub_request(:get, "#{OIDC_SPEC_ISSUER}/.well-known/openid-configuration")
       .to_return(
         status: 200, headers: { 'content-type' => 'application/json' },
-        body: JSON.generate(discovery_document(end_session_endpoint: end_session_endpoint))
+        body: JSON.generate(discovery)
       )
     public_jwk = JSON::JWK.new(@signing_key.public_key)
     stub_request(:get, "#{OIDC_SPEC_ISSUER}/jwks")
@@ -611,7 +612,7 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
 
   it 'falls back to the local signed-out page when discovery has no logout endpoint' do
     create_account
-    stub_provider(end_session_endpoint: nil)
+    stub_provider(discovery: discovery_document(end_session_endpoint: nil))
     begin_authorization
     complete_authorization
     logout_page = @client.get('/logout')
@@ -623,12 +624,123 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
     expect(@client.get('/auth-state').body).to eq('anonymous')
   end
 
+  it 'allows only the configured issuer origin for OIDC form redirects' do
+    config = oidc_config(OIDC_ISSUER: 'https://id.example.org:8443/tenant/one')
+    client = OidcAuthenticationClient.new(build_full_app(config))
+    response = client.get('/setup', 'HTTP_HOST' => 'other.test', 'HTTP_X_FORWARDED_HOST' => 'proxy.test',
+                                    'HTTP_X_FORWARDED_PROTO' => 'http')
+    expect(response['content-security-policy']).to eq("#{Framework::SecurityHeaders::POLICY} https://id.example.org:8443")
+  end
+
+  it 'rejects unsafe CSP issuer hosts and ports at startup' do
+    %w[*.example.org id.example.org; id.example.org,other.test id.example.org:65536 id.example.org:0].each do |host|
+      expect { build_full_app(oidc_config(OIDC_ISSUER: "https://#{host}/tenant")) }
+        .to raise_error(ArgumentError, /OIDC_ISSUER/)
+    end
+  end
+
+  def ip_provider_client(issuer, local_login:, browser_origin: issuer)
+    stub_const('OIDC_SPEC_ISSUER', issuer)
+    stub_provider(discovery: discovery_document(browser_origin: browser_origin))
+    create_account
+    config = oidc_config(LOCAL_LOGIN_ENABLED: local_login.to_s, OIDC_AUTO_REDIRECT: 'true')
+    client = OidcAuthenticationClient.new(build_full_app(config))
+    allow(client).to receive(:request_headers).and_wrap_original do |original|
+      original.call.merge('HTTP_SEC_FETCH_MODE' => 'navigate')
+    end
+    client
+  end
+
+  def provider_navigation(response, browser_origin)
+    expect(response).to have_attributes(
+      status: 200, headers: a_hash_including(
+        'cache-control' => 'private, no-store', 'referrer-policy' => 'no-referrer',
+        'content-security-policy' => Framework::SecurityHeaders::POLICY,
+        'refresh' => a_string_starting_with("0; url=#{browser_origin}/")
+      )
+    )
+    expect(response.headers).not_to have_key('location')
+    expect(response.body).not_to include(browser_origin, OIDC_SPEC_ISSUER, '<script', 'id_token_hint', 'state=')
+    URI(response['refresh'].delete_prefix('0; url='))
+  end
+
+  [
+    ['https://[::1]:8443', 'https://[0:0:0:0:0:0:0:1]:8443', false],
+    ['https://[0:0:0:0:0:0:0:1]:443', 'https://[::1]', true],
+    ['https://127.0.0.1:8443', 'https://127.0.0.1:8443', true]
+  ].each do |issuer, browser_origin, local|
+    it "completes browser authorization and provider logout for #{issuer} with self-only form actions" do
+      client = ip_provider_client(issuer, local_login: local, browser_origin: browser_origin)
+      page = client.get('/login')
+      expect(page['content-security-policy']).to eq(Framework::SecurityHeaders::POLICY)
+      expect(page.body.include?('id="login-form"')).to eq(local)
+      expect(page.body.include?('/js/oidc-login.js')).to eq(!local)
+      path = Framework::Authentication::OIDC_REQUEST_PATH
+      expect(client.post(path).status).to eq(403)
+      location = provider_navigation(client.post(path, _csrf: csrf_token_for(page, path)), browser_origin)
+      expect(location.path).to eq('/authorize')
+      @authorization_params = URI.decode_www_form(location.query).to_h
+      expect(@authorization_params.fetch('code_challenge_method')).to eq('S256')
+      expect(complete_authorization(client).status).to eq(302)
+      expect(DB[:account_oidc_identities].get(:issuer)).to eq(issuer)
+      logout = provider_navigation(client.post('/logout', _csrf: csrf_token(client.get('/logout'))), browser_origin)
+      expect(logout.path).to eq('/end-session')
+      expect(URI.decode_www_form(logout.query).to_h.fetch('id_token_hint')).to eq(@issued_id_token)
+      expect(client.get('/account').status).to eq(302)
+    end
+  end
+
+  it 'preserves the original redirect for a mismatched IPv6 origin on either OIDC POST' do
+    config = oidc_config(OIDC_ISSUER: 'https://[::1]:8443/tenant')
+    app = ->(env) { [302, { 'location' => env.fetch('target') }, []] }
+    policy = Framework::SecurityHeaders.new(app, auth_config: config)
+    paths = [Framework::Authentication::OIDC_REQUEST_PATH, '/logout']
+    targets = %w[https://[0:0:0:0:0:0:0:2]:8443/
+                 https://[0:0:0:0:0:0:0:1]:8444/
+                 https://[0:0:0:0:0:0:0:1]/
+                 http://[0:0:0:0:0:0:0:1]:8443/
+                 https://user@[0:0:0:0:0:0:0:1]:8443/
+                 https://[0:0:0:0:0:0:0:1]:8443/#fragment
+                 https://login.example.com:8443/ https://[:::1]:8443/]
+    paths.product(targets).each do |path, target|
+      status, headers, = policy.call('REQUEST_METHOD' => 'POST', 'PATH_INFO' => path,
+                                     'HTTP_SEC_FETCH_MODE' => 'navigate', 'target' => target)
+      expect(status).to eq(302)
+      expect(headers['location']).to eq(target)
+      expect(headers['refresh']).to be_nil
+    end
+  end
+
+  it 'keeps IP issuer navigation scoped to the exact origin, OIDC form POSTs and browser navigations' do
+    config = oidc_config(OIDC_ISSUER: 'https://[::1]:8443/tenant')
+    target = 'https://[::1]:8443/authorize?state=example'
+    app = ->(env) { [302, { 'location' => env.fetch('target', target) }, []] }
+    policy = Framework::SecurityHeaders.new(app, auth_config: config, mode: 'report-only')
+    browser = { 'REQUEST_METHOD' => 'POST', 'PATH_INFO' => '/auth/openid_connect', 'HTTP_ACCEPT' => 'text/html' }
+    _, headers, = policy.call(browser)
+    expect(headers['content-security-policy-report-only']).to eq(Framework::SecurityHeaders::POLICY)
+    expect(headers['content-security-policy']).to be_nil
+    expect(headers['refresh']).to eq("0; url=#{target}")
+    expect(config.oidc_issuer).to eq('https://[::1]:8443/tenant')
+
+    [{ 'REQUEST_METHOD' => 'GET' }, { 'PATH_INFO' => '/settings' }, { 'HTTP_SEC_FETCH_MODE' => 'cors' },
+     { 'HTTP_ACCEPT' => 'application/json' }, { 'target' => '/login' }, { 'target' => 'https://[::1]/' },
+     { 'target' => 'https://[::2]:8443/', 'HTTP_X_FORWARDED_HOST' => '[::2]:8443' },
+     { 'target' => 'https://user@[::1]:8443/' }, { 'target' => 'http://[::1]:8443/' }].each do |override|
+      status, result, = policy.call(browser.merge(override))
+      expect(status).to eq(302)
+      expect(result['refresh']).to be_nil
+      expect(result['location']).to eq(override.fetch('target', target))
+    end
+  end
+
   it 'can hide the local password form or auto-submit the OIDC POST form' do
     create_account
     oidc_only = OidcAuthenticationClient.new(build_app(oidc_config(LOCAL_LOGIN_ENABLED: 'false')))
     oidc_only_page = oidc_only.get('/login')
 
     expect(oidc_only_page.body).to include('sign in with OpenID Connect')
+    expect(oidc_only_page.body).not_to include('/js/oidc-login.js')
     expect(oidc_only_page.body).not_to include('name="login"', 'name="password"')
     expect(oidc_only.post('/login').status).to eq(404)
     begin_authorization(oidc_only)
@@ -640,13 +752,15 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
     )
     automatic_page = automatic.get('/login')
     form_position = automatic_page.body.index('id="oidc-login-form"')
-    script_position = automatic_page.body.index("document.getElementById('oidc-login-form').submit()")
+    script_position = automatic_page.body.index('<script src="/js/oidc-login.js" defer></script>')
     expect(form_position).to be < script_position
+    expect(automatic_page.body.scan('/js/oidc-login.js').length).to eq(1)
+    expect(automatic_page.body).not_to include('<script>', 'onload=')
     expect(automatic_page.body).not_to include('name="login"', 'name="password"')
 
     recovery = OidcAuthenticationClient.new(build_app(oidc_config(OIDC_AUTO_REDIRECT: 'true')))
     recovery_page = recovery.get('/login')
-    expect(recovery_page.body).not_to include("document.getElementById('oidc-login-form').submit()")
+    expect(recovery_page.body).not_to include('/js/oidc-login.js', '<script>')
     expect(recovery_page.body).to include('name="login"', 'name="password"')
   end
 
@@ -772,15 +886,25 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
     expect(error_page.status).to eq(200)
     expect(error_page.body).to include(Framework::Authentication::OIDC_FAILURE_MESSAGE)
     expect(error_page.body).not_to include(
-      "document.getElementById('oidc-login-form').submit()", OIDC_SPEC_CLIENT_SECRET
+      '/js/oidc-login.js', '<script>', OIDC_SPEC_CLIENT_SECRET
     )
     expect(logged_out_page.status).to eq(200)
     expect(logged_out_page.body).to include('you have been logged out.')
-    expect(logged_out_page.body).not_to include("document.getElementById('oidc-login-form').submit()")
+    expect(logged_out_page.body).not_to include('/js/oidc-login.js', '<script>')
 
     SpecDatabase.reset!
     setup_client = OidcAuthenticationClient.new(build_full_app(config))
     expect(setup_client.get('/setup').status).to eq(200)
+  end
+
+  it 'applies the issuer policy and suppresses referrers on OIDC redirects' do
+    create_account
+    client = OidcAuthenticationClient.new(build_full_app)
+    [begin_authorization(client), complete_authorization(client)].each do |response|
+      expect(response.status).to eq(302)
+      expect(response['content-security-policy']).to eq("#{Framework::SecurityHeaders::POLICY} #{OIDC_SPEC_ISSUER}")
+      expect(response['referrer-policy']).to eq('no-referrer')
+    end
   end
 
   it 'does not let an OIDC browser session authenticate API requests' do
