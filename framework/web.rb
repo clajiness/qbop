@@ -46,12 +46,15 @@ module Framework
     get '/events' do
       content_type 'text/event-stream'
       headers 'Cache-Control' => 'no-cache', 'X-Accel-Buffering' => 'no'
+      session_check = request.env['qbop.session_check']
+      halt 200, EventStream::SESSION_ENDED if web_auth_enabled? && !session_check.respond_to?(:call)
+
       halt 200 if request.head?
 
       subscriber = Events.subscribe
       halt 503, { 'Retry-After' => '3' }, 'Live updates are busy; reconnect shortly.' unless subscriber
 
-      body EventStream.new(subscriber)
+      body EventStream.new(subscriber, session_check: session_check)
     end
 
     get '/api-docs' do
@@ -61,6 +64,7 @@ module Framework
     get '/api-keys' do
       @new_api_key = request.session.delete(:new_api_key)
       @api_key_error = request.session.delete(:api_key_error)
+      request.env['qbop.record_activity'] = false if @api_key_error
       @api_keys = ApiKey.reverse_order(:created_at, :id).all
 
       erb :api_keys
@@ -70,6 +74,7 @@ module Framework
       @settings_page = true
       @settings_notice = request.session.delete(:settings_notice)
       @settings_error = request.session.delete(:settings_error)
+      request.env['qbop.record_activity'] = false if @settings_error
       @settings_sections = settings_presentation.sections
 
       erb :settings
@@ -79,12 +84,16 @@ module Framework
       entry = settings_entry
       if entry.environment_override?
         request.session[:settings_error] = "#{entry.label} is managed by environment and cannot be edited here."
-      elsif entry.redacted_url? && params['value'].to_s.strip.empty?
+        redirect '/settings', 303
+      end
+
+      if entry.redacted_url? && params['value'].to_s.strip.empty?
         request.session[:settings_notice] = "#{entry.label} unchanged."
       else
         changed = settings_effective_value_changed?(entry) { settings_service.set(entry.key, params['value']) }
         request.session[:settings_notice] = settings_success_message(entry, 'saved', changed: changed)
       end
+      activity_succeeded!
       redirect '/settings', 303
     rescue Service::Settings::ValidationError => e
       request.session[:settings_error] = e.message
@@ -100,6 +109,7 @@ module Framework
 
       changed = settings_effective_value_changed?(entry) { settings_service.delete(entry.key) }
       request.session[:settings_notice] = settings_success_message(entry, 'cleared', changed: changed)
+      activity_succeeded!
       redirect '/settings', 303
     end
 
@@ -112,6 +122,7 @@ module Framework
       account_notices = [authentication.change_login_notice_flash, authentication.change_password_notice_flash]
       @account_notice = notice if account_notices.include?(notice)
       @account_error = authentication.flash.delete(authentication.flash_error_key)
+      request.env['qbop.record_activity'] = false if @account_error
 
       erb :account
     end
@@ -119,6 +130,7 @@ module Framework
     get '/oidc/error' do
       halt 404 unless authentication_config.oidc_active?
 
+      request.env['qbop.record_activity'] = false
       authentication = request.env.fetch('rodauth')
       @oidc_error = authentication.flash.delete(authentication.flash_error_key)
       @oidc_error ||= Framework::Authentication::OIDC_FAILURE_MESSAGE
@@ -136,6 +148,7 @@ module Framework
     post '/api-keys' do
       issued_key = ApiKey.issue(params['name'])
       request.session[:new_api_key] = issued_key.token
+      activity_succeeded!
       redirect '/api-keys', 303
     rescue ApiKey::InvalidName => e
       request.session[:api_key_error] = e.message
@@ -149,6 +162,7 @@ module Framework
       halt 404 unless api_key
 
       api_key.delete
+      activity_succeeded!
       redirect '/api-keys', 303
     end
 
@@ -175,6 +189,7 @@ module Framework
             rename_peer: Service::Helpers.new.true?(params['wireguardrenamepeer'])
           )
           @wireguard_result = "updated instance #{result[:instance_name]} and peer #{result[:peer_name]}"
+          activity_succeeded!
         rescue Service::ProtonWireguardRotation::Busy => e
           status 409
           @wireguard_error = Service::IntegrationError.describe(e)
@@ -192,6 +207,7 @@ module Framework
       helpers = Service::Helpers.new
 
       @public_key = helpers.generate_wg_public_key(params['privatekey']&.strip)
+      activity_succeeded! if Service::Helpers::WIREGUARD_PUBLIC_KEY_FORMAT.match?(@public_key)
 
       initialize_unloaded_wireguard_targets
       erb :tools
@@ -201,7 +217,9 @@ module Framework
       helpers = Service::Helpers.new
 
       service = helpers.public_ip_provider(params['select'])
-      @public_ip = service ? "#{service} -> #{helpers.get_public_ip(service)}" : 'unknown provider'
+      address = helpers.get_public_ip(service) if service
+      @public_ip = service ? "#{service} -> #{address}" : 'unknown provider'
+      activity_succeeded! if address && address != Service::Helpers::PUBLIC_IP_LOOKUP_ERROR
 
       initialize_unloaded_wireguard_targets
       erb :tools
@@ -279,6 +297,10 @@ module Framework
     end
 
     private
+
+    def activity_succeeded!
+      request.env['qbop.activity_succeeded'] = true
+    end
 
     def h(value)
       Rack::Utils.escape_html(value)

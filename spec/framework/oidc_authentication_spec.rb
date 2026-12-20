@@ -815,6 +815,8 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
       expect(response.status).to eq(204)
       expect(response['hx-redirect']).to eq('/login')
       expect(response.body).to be_empty
+      expect(response['set-cookie']).to be_nil
+      expect(@client.get('/auth-state')['location']).to eq('/login')
       expect(@client.get('/auth-state').body).to eq('anonymous')
     end
   end
@@ -832,7 +834,27 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
     expect(response.status).to eq(204)
     expect(response['hx-redirect']).to eq('/login')
     expect(response.body).to be_empty
+    expect(response['set-cookie']).to be_nil
+    expect(client.get('/auth-state')['location']).to eq('/login')
     expect(client.get('/auth-state').body).to eq('anonymous')
+  end
+
+  it 'requires deliberate OIDC login after a passive request loses its session' do
+    create_account
+    config = oidc_config(LOCAL_LOGIN_ENABLED: 'false', OIDC_AUTO_REDIRECT: 'true')
+    client = OidcAuthenticationClient.new(build_full_app(config))
+    begin_authorization(client)
+    complete_authorization(client)
+    DB[:account_active_session_keys].delete
+
+    partial = client.get('/partials/status', 'HTTP_HX_REQUEST' => 'true')
+    expect(partial.headers).to include('hx-redirect' => '/login?manual=1')
+    expect(partial['set-cookie']).to be_nil
+    expect(client.get('/events', 'HTTP_ACCEPT' => 'text/event-stream').body).to eq(Framework::EventStream::SESSION_ENDED)
+    expect(client.get('/login?manual=1').status).to eq(302)
+    page = client.get('/login?manual=1')
+    expect(page.body).to include('sign in with OpenID Connect')
+    expect(page.body).not_to include('/js/oidc-login.js')
   end
 
   it 'keeps every direct local-password route variant unable to authenticate when disabled' do

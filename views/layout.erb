@@ -7,6 +7,7 @@
     <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"includeIndicatorStyles":false}'>
     <script src="/js/vendor/htmx-2.0.11.min.js" defer></script>
     <script src="/js/vendor/htmx-ext-sse-2.2.4.js" defer></script>
+    <% if @live_updates %><script src="/js/live-session.js" defer></script><% end %>
     <meta name="theme-color" content="#ffffff" />
     <meta name="description" content="the qbop ui" />
     <link rel="stylesheet" href="/css/vendor/terminal-0.7.5.min.css" />
@@ -45,7 +46,7 @@
     <title>qbop</title>
   </head>
   <body class="terminal">
-    <div class="container"<% if @live_updates %> hx-ext="sse" sse-connect="/events"<% end %>>
+    <div class="container"<% if @live_updates %> hx-ext="sse" sse-connect="/events" sse-close="session-ended"<% end %>>
       <%= yield %>
     </div>
   </body>

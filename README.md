@@ -197,6 +197,8 @@ The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/ab
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `WEB_AUTH_ENABLED` | `true` | Require browser authentication for the web UI. Disable only if the UI is protected by another trusted access layer. |
+| `WEB_SESSION_IDLE_SECONDS` | `1800` | End a browser session after this many seconds without activity. Automatic live updates do not count. |
+| `WEB_SESSION_MAX_AGE_SECONDS` | `43200` | End a browser session this many seconds after sign-in, regardless of activity. |
 | `LOCAL_LOGIN_ENABLED` | `true` | Offer and accept local password login. This does not remove the local account, setup, account management, or password recovery. |
 | `OIDC_ENABLED` | `false` | Enable optional OpenID Connect browser authentication. OIDC is not initialized when disabled. |
 | `OIDC_ISSUER` | | HTTPS issuer URL used for standard OIDC discovery, such as `https://id.example.com`. Required when OIDC and browser authentication are enabled. HTTP issuers are rejected, including on loopback. |
@@ -279,6 +281,12 @@ An instance without an administrator redirects browser requests to `/setup`. Cre
 Set `WEB_AUTH_ENABLED=false` only when another trusted access layer protects the UI. This disables `/setup` and `/account`. [API keys](#api-keys) are still required.
 
 qbop generates the browser session secret in the persistent data volume.
+
+Browser sessions also have active records in SQLite. The upgrade that introduces active sessions asks existing browser users to sign in again. It preserves administrator credentials, OIDC identity links and API keys.
+
+Both session limits accept positive integers. The idle limit must be at most the maximum age. Successful browser navigation and form submissions count as activity. Rejected submissions, their error pages, live refreshes, EventSource connections and static assets do not. When a live session ends, the next check redirects to a sign-in page that requires a deliberate action, including for automatic OIDC deployments. Event streams check before sending notifications and at least every 15 seconds while idle.
+
+Sign-out revokes the current browser session. A password change revokes other browser sessions. Terminal password recovery revokes all browser sessions. API keys remain independent of browser sessions.
 
 ### OpenID Connect
 

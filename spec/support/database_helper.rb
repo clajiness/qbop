@@ -2,6 +2,7 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
   CLEANUP_TABLES = %i[
     settings
     api_keys
+    account_active_session_keys
     account_oidc_identities
     account_password_hashes
     accounts
@@ -35,10 +36,18 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
     Sequel::Model.plugin :update_or_create
 
     create_tables
+    create_active_sessions
     load_models
     set_datasets
   end
   private_class_method :initialize_database
+
+  def self.create_active_sessions
+    Sequel.extension :migration
+    Sequel::Migrator.run(DB, File.expand_path('../../db/migrate', __dir__), current: 10, target: 11)
+    DB.drop_table(:schema_info)
+  end
+  private_class_method :create_active_sessions
 
   def self.clear_tables
     DB.transaction do

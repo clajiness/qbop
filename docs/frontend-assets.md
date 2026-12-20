@@ -54,3 +54,15 @@ shasum -a 256 "$work/asset"
 3. Set `OIDC_PUBLIC_URL=http://127.0.0.1:4567`, `OIDC_ENABLED=true`, the test client credentials, `OIDC_AUTO_REDIRECT=true` and `CSP_MODE=enforce`. Repeat with the provider advertising its exact issuer at `https://localhost:8443`, `https://127.0.0.1:8443` and `https://[::1]:8443`. Match the bind address and certificate to each issuer. Restart qbop after each change.
 4. In fresh Firefox and Chromium profiles, test local recovery and manual OIDC with `LOCAL_LOGIN_ENABLED=true`, then automatic login with it disabled. Verify PKCE S256, state, nonce, the signed callback, a Settings save and provider logout. Deny authorization once and verify that only a deliberate retry starts another request.
 5. Check for CSP violations and duplicate submissions. DNS issuers use a 302 redirect. For IP issuers, qbop keeps `form-action 'self'` and completes the local form POST with a no-store HTML response and an immediate `Refresh` to the provider. Confirm the destination receives no referrer. Repeat IPv6 in `report-only` mode and check that only the CSP header name changes. Avoid recording cookie values, redirect headers or token-bearing URLs.
+
+## Verify browser session revocation
+
+CS4-01 is covered by the application and active-session specs. Run these against the current patched application using disposable data.
+
+```sh
+bundle exec rspec spec/framework/{active_sessions,application,event_stream,oidc_authentication}_spec.rb
+```
+
+The delayed-response tests hold a passive response until the browser finishes a sign-in or sign-out. Neither delayed response should contain a session cookie. After sign-out, protected requests must still require authentication. After sign-in, an earlier anonymous response must leave the new session usable. The expired-session tests also verify that touch operations never recreate a row or restore an expired one.
+
+In the synthetic OIDC browser setup above, open the dashboard and observe live refreshes. With a short test idle limit, let the session expire without navigating. Check that the live stream closes and the sign-in page waits for user action, even with automatic OIDC enabled. In a fresh session, interrupt only the stream connection and verify that it reconnects and refreshes the dashboard. Repeat in Firefox and Chromium. Record response statuses and whether cookies were set without recording cookie values or token-bearing URLs.

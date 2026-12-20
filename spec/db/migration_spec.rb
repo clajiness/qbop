@@ -112,6 +112,26 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
     end
   end
 
+  it 'adds an empty session table to an existing database and cascades account removal' do
+    db = Sequel.sqlite
+    Sequel.extension :migration
+    Sequel::Migrator.run(db, 'db/migrate', target: 10)
+    account_id = db[:accounts].insert(email: 'admin@example.com')
+    db[:account_password_hashes].insert(id: account_id, password_hash: 'retained')
+    run_migrations(db)
+    sessions = db[:account_active_session_keys]
+    expect(sessions).to be_empty
+    expect(db[:account_password_hashes].get(:password_hash)).to eq('retained')
+    sessions.insert(account_id: account_id, session_id: 'synthetic')
+    expect(sessions.first.values_at(:created_at, :last_use)).to all(be_a(Time))
+    expect { sessions.insert(account_id: account_id, session_id: 'synthetic') }
+      .to raise_error(Sequel::UniqueConstraintViolation)
+    db[:accounts].where(id: account_id).delete
+    expect(sessions).to be_empty
+  ensure
+    db&.disconnect
+  end
+
   it 'labels legacy history as Proton and preserves it across migration rollback and reapplication' do
     db = Sequel.sqlite
     Sequel.extension :migration

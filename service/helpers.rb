@@ -9,6 +9,8 @@ module Service
   # and parsing specific configuration values used in the application.
   class Helpers # rubocop:disable Metrics/ClassLength
     HISTORY_PAGE_SIZES = [25, 50, 100].freeze
+    WIREGUARD_PUBLIC_KEY_FORMAT = %r{\A[A-Za-z0-9+/]{43}=\z}
+    PUBLIC_IP_LOOKUP_ERROR = 'error retrieving public ip'.freeze
     PUBLIC_IP_PROVIDERS = {
       'akamai' => %w[whoami.akamai.net. @ns1-1.akamaitech.net.],
       'cloudflare' => %w[whoami.cloudflare ch txt @1.1.1.1],
@@ -209,7 +211,7 @@ module Service
       )
 
       key = stdout.chomp
-      return key if status&.success? && key != private_key && key.match?(%r{\A[A-Za-z0-9+/]{43}=\z})
+      return key if status&.success? && key != private_key && WIREGUARD_PUBLIC_KEY_FORMAT.match?(key)
 
       'error generating public key'
     rescue StandardError
@@ -221,13 +223,13 @@ module Service
       return 'unknown provider' unless args
 
       stdout, _, status = Open3.capture3('timeout', '5', 'dig', *args, '+short')
-      return 'error retrieving public ip' unless status.success?
+      return PUBLIC_IP_LOOKUP_ERROR unless status.success?
 
       address = stdout.tr('"', '')
       IPAddr.new(address.strip)
       address
     rescue StandardError
-      'error retrieving public ip'
+      PUBLIC_IP_LOOKUP_ERROR
     end
 
     def public_ip_provider(provider)
