@@ -257,14 +257,17 @@ For OPNsense, follow its [WireGuard selective-routing guide](https://docs.opnsen
 
 ### OPNsense API permissions
 
-One dedicated OPNsense user and API key can support both features. Grant only **Firewall: Alias: Edit** for port synchronization, or both privileges if you also use the importer. qbop does not need **All pages**.
+Configure one API key and secret for a dedicated OPNsense user. Grant the privileges for the features you use.
 
 | Feature | Required OPNsense privilege | Privilege ID |
 | :--- | :--- | :--- |
-| Automatic port synchronization | Firewall: Alias: Edit | [`page-firewall-alias-edit`](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Core/ACL/ACL.xml) |
-| WireGuard configuration importer | VPN: WireGuard: Configuration | [`page-wireguard-config`](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Wireguard/ACL/ACL.xml) |
+| Port synchronization only | Firewall: Alias: Edit | [`page-firewall-alias-edit`](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Core/ACL/ACL.xml) |
+| WireGuard import only | VPN: WireGuard: Configuration | [`page-wireguard-config`](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Wireguard/ACL/ACL.xml) |
+| Both features | Both privileges | `page-firewall-alias-edit` and `page-wireguard-config` |
 
 qbop uses the [firewall API](https://docs.opnsense.org/development/api/core/firewall.html) to find, read, update and apply the alias. The [WireGuard API](https://docs.opnsense.org/development/api/core/wireguard.html) calls for discovery, configuration changes, reconfiguration, runtime checks and rollback all use the same WireGuard privilege.
+
+`OPN_SKIP=true` disables both features. For WireGuard import, leave it set to `false`. With only the WireGuard privilege, imports can work, but the background job still attempts alias synchronization when a forwarded port is available and reports an error if the alias is missing or the account lacks access.
 
 **Protect the key and secret.** These privileges also allow changes to other firewall aliases and other WireGuard instances and peers. Each API key inherits its owner's effective privileges. Separate keys for the same user cannot limit access by feature.
 
@@ -393,12 +396,18 @@ The command resets the existing administrator password. Replace `qbop` in the ho
 
 ### API keys
 
-Every API endpoint, including `/api/health`, requires a Bearer API key even with `WEB_AUTH_ENABLED=false`.
+Every API endpoint, including `/api/health`, requires a Bearer API key even with `WEB_AUTH_ENABLED=false`. A missing, invalid or revoked key receives `401`. A valid key without the required permission receives `403`.
+
+| Scope | Access |
+| :--- | :--- |
+| `read` (default for new keys) | Stats, health, notifications, About, logs, history and public IP lookup |
+| `wireguard` | WireGuard target discovery, configuration import and public-key derivation |
+| `both` | Read and WireGuard access |
 
 To configure an API client:
 
 1. Open `/api-keys` from the web UI.
-2. Create a named key and copy the complete `qbop_...` value. qbop shows it once.
+2. Create a named key, choose its scope, and copy the complete `qbop_...` value. qbop shows it once.
 3. Send it in the `Authorization` header.
 
    ```http
@@ -406,6 +415,8 @@ To configure an API client:
    ```
 
 4. When rotating a key, verify the replacement before revoking the old one.
+
+The scope migration assigns `both` to existing keys and preserves their tokens. To narrow access, create a scoped replacement, switch the client, verify it, then revoke the original. Older qbop versions do not enforce API key scopes.
 
 If you disable browser authentication, protect `/api-keys` and the rest of the UI with your external access layer.
 
@@ -417,9 +428,9 @@ Use `/tools` to import a ProtonVPN `.conf` file when rotating an existing OPNsen
 
 - Generate the ProtonVPN configuration as described in [Integration setup](#protonvpn-and-opnsense).
 - Both the selected instance and peer must be enabled and dedicated to each other, with no other peer or instance associations.
-- Grant the dedicated user both [OPNsense API permissions](#opnsense-api-permissions).
+- Grant the dedicated user the WireGuard configuration privilege. Add the alias edit privilege if you also synchronize ports. [OPNsense API permissions](#opnsense-api-permissions)
 
-Select the associated instance and peer, then upload or paste the configuration. qbop does not log, persist, or return uploaded and pasted configurations.
+Select the associated instance and peer, then upload or paste a configuration of at most 16 KiB. The bundled Puma server rejects request bodies over 128 KiB with `413`. This server-wide limit includes JSON encoding and multipart overhead. Send private configuration and keys in request bodies. qbop does not log or return them.
 
 ### What changes and what is preserved
 
@@ -440,11 +451,13 @@ During an import, qbop:
 5. Re-enables the instance and applies again.
 6. Verifies that the runtime instance and peer use the imported public keys, without requiring a fresh handshake.
 
-If an import fails after changes begin, qbop tries to restore the peer and instance configuration while the instance is disabled. It reapplies the original enabled state, verifies the previous runtime keys, and reports any incomplete rollback.
+qbop checks the original configuration and keys needed for rollback before disabling the instance. If an import fails after changes begin, qbop tries to restore the peer and instance configuration while the instance is disabled. It reapplies the original enabled state, verifies the previous runtime keys, and reports any incomplete rollback. A hard termination or concurrent edit made directly on OPNsense can require manual recovery.
 
 ## API
 
 Open `/api-docs` for endpoint descriptions, examples, and status codes. Create an [API key](#api-keys) before sending requests. Logs and history accept the web UI's [query parameters](#query-parameters).
+
+The deprecated `GET /api/tools/pubkey` endpoint has been removed. Update clients to use `POST /api/tools/pubkey` with `{"private_key":"…"}` in the JSON body and a key scoped to `wireguard` or `both`. The response still contains `public_key`.
 
 `/api/stats` and `/api/health` return the running `port_source`. If the configured source or integration skip flags differ, they also return `configured_port_source` and `restart_required: true`. Other pending settings, such as `LOOP_FREQ` or credentials, are outside that check. The legacy `protonvpn` and `records.longest_time_on_same_port.proton` fields represent the running source. History entries identify their own source.
 

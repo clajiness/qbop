@@ -177,11 +177,12 @@ module Framework
     end
 
     post '/api-keys' do
-      issued_key = ApiKey.issue(params['name'])
+      input = request.POST
+      issued_key = ApiKey.issue(input['name'], scope: input.fetch('scope', ApiKey::DEFAULT_SCOPE))
       request.session[:new_api_key] = issued_key.token
       activity_succeeded!
       redirect '/api-keys', 303
-    rescue ApiKey::InvalidName => e
+    rescue ApiKey::InvalidName, ApiKey::InvalidScope => e
       request.session[:api_key_error] = e.message
       redirect '/api-keys', 303
     end
@@ -203,20 +204,25 @@ module Framework
     end
 
     post '/wireguard-import' do # rubocop:disable Metrics/BlockLength
+      if request.GET.keys.intersect?(%w[wireguardconfig wireguardfile])
+        halt 422, 'configuration must be provided in the request body'
+      end
+
       if opnsense_skipped?
         load_wireguard_targets
       else
         begin
-          @wireguard_instance_uuid = params['wireguardinstance'].to_s.strip
-          @wireguard_peer_uuid = params['wireguardpeer'].to_s.strip
-          config = Service::Helpers.new.wireguard_config(expected_revision: params['destination_revision'].to_s)
-          config_text = wireguard_config_input(params['wireguardconfig']&.to_s)
+          input = request.POST
+          @wireguard_instance_uuid = input['wireguardinstance'].to_s.strip
+          @wireguard_peer_uuid = input['wireguardpeer'].to_s.strip
+          config = Service::Helpers.new.wireguard_config(expected_revision: input['destination_revision'].to_s)
+          config_text = wireguard_config_input(input)
           wireguard = Service::ProtonWireguard.new.import(config_text)
           result = Service::ProtonWireguardRotation.new(config).rotate(
             wireguard,
             instance_uuid: @wireguard_instance_uuid,
             peer_uuid: @wireguard_peer_uuid,
-            rename_peer: Service::Helpers.new.true?(params['wireguardrenamepeer'])
+            rename_peer: Service::Helpers.new.true?(input['wireguardrenamepeer'])
           )
           @wireguard_result = "updated instance #{result[:instance_name]} and peer #{result[:peer_name]}"
           activity_succeeded!
@@ -239,9 +245,13 @@ module Framework
     end
 
     post '/pubkey' do
+      halt 422, 'private key must be provided in the request body' if request.GET.key?('privatekey')
+
       helpers = Service::Helpers.new
 
-      @public_key = helpers.generate_wg_public_key(params['privatekey']&.strip)
+      private_key = request.POST['privatekey']
+      @public_key = helpers.generate_wg_public_key(private_key.strip) if private_key.is_a?(String)
+      @public_key ||= 'error generating public key'
       activity_succeeded! if Service::Helpers::WIREGUARD_PUBLIC_KEY_FORMAT.match?(@public_key)
 
       initialize_unloaded_wireguard_targets
@@ -468,8 +478,8 @@ module Framework
       [AuthenticationConfig::OIDC_FAILURE_PATH, AuthenticationConfig::LOGGED_OUT_PATH].include?(request.path_info)
     end
 
-    def wireguard_config_input(pasted_config)
-      upload = params['wireguardfile']
+    def wireguard_config_input(input)
+      upload = input['wireguardfile']
       if upload.is_a?(Hash)
         tempfile = upload[:tempfile] || upload['tempfile']
         if tempfile.respond_to?(:read)
@@ -478,7 +488,7 @@ module Framework
         end
       end
 
-      pasted_config
+      input['wireguardconfig']
     end
 
     def load_wireguard_targets

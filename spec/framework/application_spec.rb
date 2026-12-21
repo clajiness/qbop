@@ -1098,24 +1098,23 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
     expect(docs_page.body).to include(
       'api reference', '/api/health', 'Authorization: Bearer &lt;api-key&gt;', 'href="/api-keys"',
-      'POST</strong> <code>/api/tools/pubkey</code>', 'GET</strong> <code>/api/tools/pubkey</code>',
-      'deprecated', 'protonvpn', 'opnsense', 'qbittorrent', 'wireguard', 'ruby'
+      'POST</strong> <code>/api/tools/pubkey</code>', 'protonvpn', 'opnsense', 'qbittorrent', 'wireguard', 'ruby'
     )
     expect(docs_page.body).not_to include(
       'action="/api-keys"', 'action="/api-docs/keys"',
       issued_key.api_key.token_prefix, '<legend>create api key</legend>', '>revoke</button>',
-      'ProtonVPN', 'OPNsense', 'qBittorrent', 'WireGuard', 'Ruby'
+      'GET</strong> <code>/api/tools/pubkey</code>', 'ProtonVPN', 'OPNsense', 'qBittorrent', 'WireGuard', 'Ruby'
     )
     expect(docs_page.body).not_to match(%r{href="/api(?:/|")})
     documented_endpoints = {
       'GET' => %w[/api/stats /api/health /api/notifications /api/about /api/logs /api/history
-                  /api/tools/pubkey /api/tools/public-ip /api/tools/wireguard-targets],
+                  /api/tools/public-ip /api/tools/wireguard-targets],
       'POST' => %w[/api/tools/pubkey /api/tools/wireguard-import]
     }
     documented_endpoints.each do |method, paths|
       paths.each { |path| expect(docs_page.body).to include("<strong>#{method}</strong> <code>#{path}</code>") }
     end
-    expect(docs_page.body.scan(%r{</fieldset>\s*<br>}).length).to eq(9)
+    expect(docs_page.body.scan(%r{</fieldset>\s*<br>}).length).to eq(8)
   end
 
   it 'renders API key management without adding it to the primary navigation' do
@@ -1128,7 +1127,8 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(keys_page.status).to eq(200)
     expect(keys_page['cache-control']).to include('no-store')
     expect(keys_page.body).to include(
-      '<h4><em>api keys</em></h4>', 'action="/api-keys"', issued_key.api_key.token_prefix
+      '<h4><em>api keys</em></h4>', 'action="/api-keys"', issued_key.api_key.token_prefix,
+      '<option value="read" selected>', '<option value="wireguard">', '<option value="both">', '<td>read</td>'
     )
     expect(keys_page.body.scan('href="/api-keys"').length).to eq(0)
     expect(keys_page.body.scan('href="/api-docs">api docs</a>').length).to eq(2)
@@ -1151,7 +1151,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(sessions.get(:last_use)).to eq(previous)
   end
 
-  it 'creates an API key with CSRF and displays its secret exactly once' do
+  it 'creates an API key with CSRF and displays its secret exactly once' do # rubocop:disable Metrics/BlockLength
     create_account
     client = ApplicationSessionClient.new(app)
     login(client)
@@ -1161,7 +1161,8 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(ApiKey.count).to eq(0)
 
     creation_path = '/api-keys'
-    creation = client.post(creation_path, name: 'home assistant', _csrf: csrf_token_for(page, creation_path))
+    fields = { name: 'home assistant', scope: 'wireguard', _csrf: csrf_token_for(page, creation_path) }
+    creation = client.post(creation_path, **fields)
     expect(creation.status).to eq(303)
     expect(redirect_path(creation)).to eq('/api-keys')
     expect(creation['cache-control']).to eq('private, no-store')
@@ -1175,12 +1176,13 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(secret_page.body).to include('copy this api key now. it will not be shown again.')
     expect(token).not_to be_nil
     expect(api_key.name).to eq('home assistant')
+    expect(api_key.scope).to eq('wireguard')
     expect(api_key.token_digest).to eq(Digest::SHA256.hexdigest(token))
     expect(api_key.values.values).not_to include(token)
     expect(creation['set-cookie']).not_to include(token)
 
     later_page = client.get('/api-keys')
-    expect(later_page.body).to include("#{api_key.token_prefix}...")
+    expect(later_page.body).to include("#{api_key.token_prefix}...", '<td>wireguard</td>')
     expect(later_page.body).not_to include(token)
   end
 

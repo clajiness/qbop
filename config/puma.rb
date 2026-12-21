@@ -2,6 +2,7 @@
 # request thread; the eight-subscriber cap leaves eight threads for ordinary HTTP.
 workers 0
 threads 2, 16
+http_content_length_limit 128 * 1024
 
 # Long-lived streams must not prevent a container from stopping or restarting.
 force_shutdown_after 5

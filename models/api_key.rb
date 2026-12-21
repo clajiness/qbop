@@ -8,14 +8,23 @@ class ApiKey < Sequel::Model # rubocop:disable Style/Documentation
   TOKEN_PATTERN = /\A#{Regexp.escape(TOKEN_PREFIX)}[0-9a-f]{#{TOKEN_BYTES * 2}}\z/
   DISPLAY_CHARACTERS = 8
   MAX_NAME_LENGTH = 100
+  DEFAULT_SCOPE = 'read'.freeze
+  SCOPES = {
+    'read' => %w[read].freeze,
+    'wireguard' => %w[wireguard].freeze,
+    'both' => %w[read wireguard].freeze
+  }.freeze
   IssuedKey = Data.define(:api_key, :token)
   InvalidName = Class.new(ArgumentError)
+  InvalidScope = Class.new(ArgumentError)
 
-  def self.issue(name, now: Time.now)
+  def self.issue(name, scope: DEFAULT_SCOPE, now: Time.now)
     name = normalize_name(name)
+    raise InvalidScope, 'select a valid api key scope' unless SCOPES.key?(scope)
+
     token = "#{TOKEN_PREFIX}#{SecureRandom.hex(TOKEN_BYTES)}"
     api_key = create(
-      name: name,
+      name: name, scope: scope,
       token_digest: digest(token),
       token_prefix: token[0, TOKEN_PREFIX.length + DISPLAY_CHARACTERS],
       created_at: now
@@ -33,6 +42,10 @@ class ApiKey < Sequel::Model # rubocop:disable Style/Documentation
 
     updated = where(id: api_key.id).update(last_used_at: now)
     api_key if updated == 1
+  end
+
+  def allows?(permission)
+    SCOPES.fetch(scope, []).include?(permission)
   end
 
   def self.normalize_name(name)

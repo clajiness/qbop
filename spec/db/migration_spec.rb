@@ -101,7 +101,8 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
 
   def expect_original_rows(db, original_data)
     original_data.each do |table, rows|
-      expect(db[table].all.map { |row| row.except(:opnsense_target, :opnsense_inactive_pending_applies) }).to eq(rows)
+      actual = db[table].all.map { |row| row.except(:opnsense_target, :opnsense_inactive_pending_applies, :scope) }
+      expect(actual).to eq(rows)
     end
   end
 
@@ -240,18 +241,38 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
       token_digest: include(allow_null: false),
       token_prefix: include(allow_null: false),
       created_at: include(type: :datetime, allow_null: false),
-      last_used_at: include(type: :datetime, allow_null: true)
+      last_used_at: include(type: :datetime, allow_null: true),
+      scope: include(allow_null: false, ruby_default: 'read')
     )
     expect(unique_index?(db, :api_keys, [:token_digest])).to eq(true)
 
     attributes = {
       name: 'automation', token_digest: 'digest', token_prefix: 'qbop_12345678', created_at: Time.now
     }
-    db[:api_keys].insert(attributes)
+    id = db[:api_keys].insert(attributes)
 
+    expect(db[:api_keys].where(id: id).get(:scope)).to eq('read')
+    expect { db[:api_keys].where(id: id).update(scope: 'invalid') }.to raise_error(Sequel::CheckConstraintViolation)
+    expect { db[:api_keys].where(id: id).update(scope: nil) }.to raise_error(Sequel::NotNullConstraintViolation)
     expect { db[:api_keys].insert(attributes.merge(name: 'other')) }
       .to raise_error(Sequel::UniqueConstraintViolation)
     expect(db[:accounts].count).to eq(0)
+  end
+
+  it 'rolls back the scope schema change when the legacy key backfill fails' do
+    db = Sequel.sqlite
+    Sequel.extension :migration
+    Sequel::Migrator.run(db, 'db/migrate', target: 13)
+    keys = instance_double(Sequel::Dataset)
+    allow(db).to receive(:[]).and_call_original
+    allow(db).to receive(:[]).with(:api_keys).and_return(keys)
+    allow(keys).to receive(:update).with(scope: 'both').and_raise(Sequel::DatabaseError, 'synthetic write failure')
+
+    expect { run_migrations(db) }.to raise_error(Sequel::DatabaseError, 'synthetic write failure')
+    expect(db.schema(:api_keys, reload: true).to_h).not_to have_key(:scope)
+    expect(db[:schema_info].get(:version)).to eq(13)
+  ensure
+    db&.disconnect
   end
 
   it 'creates the minimal Rodauth schema with unique login and singleton indexes' do

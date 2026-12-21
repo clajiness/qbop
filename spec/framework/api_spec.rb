@@ -3,6 +3,7 @@ Bundler.require(:default)
 
 require 'base64'
 require 'rack/mock'
+require 'tempfile'
 require_relative '../support/database_helper'
 require_relative '../support/settings_secret_helper'
 require_relative '../../service/helpers'
@@ -61,7 +62,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
         updated_at: Time.now
       )
     end
-    issued_key = ApiKey.issue('api spec')
+    issued_key = ApiKey.issue('api spec', scope: 'both')
     @api_key = issued_key.api_key
     @api_token = issued_key.token
   end
@@ -306,6 +307,53 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(api_get('/api/health').status).to eq(200)
   end
 
+  context 'route permissions' do # rubocop:disable Metrics/BlockLength
+    {
+      'read' => %w[stats health notifications about logs history tools/public-ip].map { |path| [:get, "/api/#{path}"] },
+      'wireguard' => [[:get, '/api/tools/wireguard-targets'],
+                      [:post, '/api/tools/wireguard-import'], [:post, '/api/tools/pubkey']]
+    }.each do |permission, routes|
+      routes.each do |method, path|
+        it "requires #{permission} permission for #{method.upcase} #{path}" do
+          ENV['OPN_SKIP'] = 'true'
+          expect(Service::Opnsense).not_to receive(:new)
+          expect_any_instance_of(Service::Helpers).not_to receive(:generate_wg_public_key)
+          tokens = ApiKey::SCOPES.each_key.to_h { |scope| [scope, ApiKey.issue(scope, scope: scope).token] }
+          revoked = ApiKey.issue('revoked', scope: 'both')
+          revoked.api_key.delete
+          status = { '/api/tools/wireguard-targets' => 503, '/api/tools/wireguard-import' => 503,
+                     '/api/tools/pubkey' => 422 }.fetch(path, 200)
+
+          aggregate_failures do
+            tokens.each do |scope, token|
+              expected = [permission, 'both'].include?(scope) ? status : 403
+              expect(scoped_request(method, path, token).status).to eq(expected), "#{scope} scope"
+            end
+            [nil, 'invalid', revoked.token].each do |token|
+              response = scoped_request(method, path, token)
+              expect(response.status).to eq(401)
+              expect(response['www-authenticate']).to eq('Bearer realm="qbop"')
+            end
+          end
+        end
+      end
+    end
+
+    def scoped_request(method, path, token)
+      method == :get ? api_get(path, token: token) : api_post(path, {}, token: token)
+    end
+
+    it 'applies the GET permission to automatic HEAD requests' do
+      read = ApiKey.issue('status').token
+      wireguard = ApiKey.issue('operator', scope: 'wireguard').token
+      client = Rack::MockRequest.new(app)
+
+      expect(client.head('/api/health', 'HTTP_AUTHORIZATION' => "Bearer #{read}").status).to eq(200)
+      expect(client.head('/api/health', 'HTTP_AUTHORIZATION' => "Bearer #{wireguard}").status).to eq(403)
+      expect(client.head('/api/health').status).to eq(401)
+    end
+  end
+
   it 'updates last use only after successful authentication' do
     expect(api_get('/api/health', token: nil).status).to eq(401)
     expect(api_get('/api/health', token: "#{ApiKey::TOKEN_PREFIX}#{'0' * 64}").status).to eq(401)
@@ -479,13 +527,13 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(response_json(response)['notifications']).to include('info' => 'v2.7.0', 'active' => true)
   end
 
-  it 'keeps the deprecated GET public key endpoint functional' do
-    ENV['OPN_SKIP'] = 'true'
-    allow_any_instance_of(Service::Helpers).to receive(:generate_wg_public_key).and_return('public-key')
+  it 'rejects the retired GET public key method without processing query material' do
+    expect_any_instance_of(Service::Helpers).not_to receive(:generate_wg_public_key)
+    response = api_get('/api/tools/pubkey?private-key=synthetic-deprecated-secret')
 
-    response = api_get('/api/tools/pubkey?private-key=private-key')
-
-    expect(response_json(response)['public_key']).to eq('public-key')
+    expect(response.status).to eq(405)
+    expect(response['allow'].split(', ')).to contain_exactly('OPTIONS', 'POST')
+    expect(response.body).not_to include('synthetic-deprecated-secret')
   end
 
   it 'derives a public key from a private key in the POST JSON body' do
@@ -538,13 +586,47 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     private_key = 'distinctive-query-api-private-key'
     expect_any_instance_of(Service::Helpers).not_to receive(:generate_wg_public_key)
 
-    response = api_post("/api/tools/pubkey?private_key=#{private_key}", {})
+    %w[private_key private-key].each do |parameter|
+      request_body = { private_key: Base64.strict_encode64('a' * 32) }
+      response = api_post("/api/tools/pubkey?#{parameter}=#{private_key}", request_body)
+      expect(response.status).to eq(422)
+      expect(response_json(response)).to eq('error' => 'private_key must be provided in the JSON request body')
+      expect(response.body).not_to include(private_key)
+    end
+  end
+
+  it 'rejects query-string configuration even with body input before looking up a firewall' do
+    expect_any_instance_of(Service::Helpers).not_to receive(:wireguard_config)
+    expect(Service::ProtonWireguard).not_to receive(:new)
+
+    response = api_post('/api/tools/wireguard-import?config=synthetic-query-config', { config: 'body-config' })
 
     expect(response.status).to eq(422)
-    expect(response_json(response)).to eq(
-      'error' => 'private_key must be provided in the JSON request body'
-    )
-    expect(response.body).not_to include(private_key)
+    expect(response_json(response)).to eq('error' => 'config must be provided in the request body')
+  end
+
+  it 'enforces the 16 KiB decoded config limit before creating a rotation client' do
+    expect(Service::ProtonWireguardRotation).not_to receive(:new)
+    config = 'x' * (Service::ProtonWireguard::MAX_CONFIG_BYTES + 1)
+
+    response = api_post('/api/tools/wireguard-import', { config: config })
+
+    expect(response.status).to eq(422)
+    expect(response_json(response)).to eq('error' => 'configuration exceeds 16384 bytes')
+  end
+
+  it 'rejects an import for the former destination before opening a client or parsing the profile' do
+    settings = Service::Settings.new
+    settings.set(:opnsense_interface_addr, 'https://old-firewall.test')
+    revision = settings.integration_revision(:opnsense_interface_addr)
+    settings.set(:opnsense_interface_addr, 'https://new-firewall.test')
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    response = api_post('/api/tools/wireguard-import', { config: 'synthetic-profile', destination_revision: revision })
+
+    expect(response.status).to eq(409)
+    expect(response.body).not_to include('synthetic-profile')
   end
 
   it 'returns selectable OPNsense WireGuard targets' do
@@ -670,21 +752,22 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'returns conflict when another WireGuard rotation is in progress' do
-    allow_any_instance_of(Service::ProtonWireguard).to receive(:import).and_return(
-      instance: {}, peer: {}
-    )
-    rotation = instance_double(Service::ProtonWireguardRotation)
-    allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
-    allow(rotation).to receive(:rotate)
-      .and_raise(Service::ProtonWireguardRotation::Busy.safe('another rotation is already in progress'))
+    allow_any_instance_of(Service::ProtonWireguard).to receive(:import).and_return(instance: {}, peer: {})
+    opnsense = instance_double(Service::Opnsense, validate_wireguard_config: nil)
+    allow(Service::Opnsense).to receive(:new).and_return(opnsense)
+    expect(opnsense).not_to receive(:wireguard_instance)
 
-    response = api_post(
-      '/api/tools/wireguard-import',
-      { config: '[Interface]', instance_uuid: 'instance', peer_uuid: 'peer' }
-    )
+    response = Tempfile.create('qbop-competing-import') do |lock|
+      lock.flock(File::LOCK_EX)
+      stub_const('Service::ProtonWireguardRotation::LOCK_PATH', lock.path)
+      api_post('/api/tools/wireguard-import', {
+                 config: '[Interface]', instance_uuid: '11111111-1111-4111-8111-111111111111',
+                 peer_uuid: '22222222-2222-4222-8222-222222222222'
+               })
+    end
 
     expect(response.status).to eq(409)
-    expect(response_json(response)['error']).to include('another rotation is already in progress')
+    expect(response_json(response)['error']).to include('wireguard rotation is already in progress')
   end
 
   it 'returns the rollback outcome when a synchronous WireGuard rotation fails' do

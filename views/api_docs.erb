@@ -16,6 +16,7 @@
   <br>
 
   <p>set <code>QBOP_URL</code> to the qbop origin and <code>QBOP_API_KEY</code> to a complete <code>qbop_...</code> secret before using the examples. responses are JSON. a missing, malformed, or revoked key returns <code>401</code> with <code>{"error":"unauthorized"}</code>.</p>
+  <p>status, information, and public IP lookup require <code>read</code>. target discovery, configuration import, and public-key derivation require <code>wireguard</code>. a key with <code>both</code> can use all these endpoints. a valid key without the required scope receives <code>403</code>.</p>
 </section>
 
 <hr>
@@ -155,18 +156,6 @@
   <br>
 
   <fieldset class="api-endpoint">
-    <legend><strong>GET</strong> <code>/api/tools/pubkey</code> — deprecated</legend>
-    <p>compatibility endpoint that accepts the wireguard private key in the <code>private-key</code> query parameter. use the POST endpoint so private key material is sent in the request body.</p>
-    <pre><code>curl --fail-with-body \
-  -H "Authorization: Bearer $QBOP_API_KEY" \
-  --get --data-urlencode "private-key=BASE64_WIREGUARD_PRIVATE_KEY" \
-  "$QBOP_URL/api/tools/pubkey"</code></pre>
-    <pre><code>{"public_key":"BASE64_WIREGUARD_PUBLIC_KEY"}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code></p>
-  </fieldset>
-  <br>
-
-  <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/tools/public-ip</code></legend>
     <p>looks up the public IP address through a selected DNS provider.</p>
     <p><strong>query parameter:</strong> <code>service</code> — <code>akamai</code>, <code>cloudflare</code>, <code>google</code>, or <code>opendns</code>.</p>
@@ -180,7 +169,7 @@
 
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/tools/wireguard-targets</code></legend>
-    <p>returns eligible opnsense wireguard instances and peers for use with the import endpoint.</p>
+    <p>lists candidate opnsense wireguard instances and peers. import verifies that your selected instance and peer are enabled and dedicated to each other.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
   -H "Authorization: Bearer $QBOP_API_KEY" \
@@ -200,7 +189,7 @@
     <legend><strong>POST</strong> <code>/api/tools/wireguard-import</code></legend>
     <p>imports a protonvpn wireguard configuration into a dedicated, enabled opnsense instance and peer. the rotation is synchronous and preserves opnsense-local DNS, gateway, routing, firewall, NAT, and interface settings.</p>
     <ul>
-      <li><code>config</code> — required protonvpn wireguard configuration text, at most 16 KiB.</li>
+      <li><code>config</code> — required protonvpn wireguard configuration text in the request body, at most 16 KiB. the bundled server limits the entire body to 128 KiB.</li>
       <li><code>instance_uuid</code> — required UUID from <code>/api/tools/wireguard-targets</code>.</li>
       <li><code>peer_uuid</code> — required UUID from <code>/api/tools/wireguard-targets</code>.</li>
       <li><code>destination_revision</code> — required value from the same response as the selected targets.</li>
@@ -221,7 +210,7 @@
 }
 JSON</code></pre>
     <pre><code>{"wireguard_import":{"instance_name":"proton-instance","peer_name":"proton-peer"}}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>409</code> if the revision is stale or another rotation is running, <code>422</code> for invalid input or a failed rotation, <code>503</code> when <code>OPN_SKIP=true</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>403</code> for insufficient scope, <code>409</code> if the revision is stale or another rotation is running, <code>413</code> if the request body exceeds the server limit, <code>422</code> for invalid input or a failed rotation, <code>503</code> when <code>OPN_SKIP=true</code></p>
   </fieldset>
 </section>
 <br>

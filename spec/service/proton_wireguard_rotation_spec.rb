@@ -20,6 +20,9 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
   let(:other_instance_uuid) { '33333333-3333-4333-8333-333333333333' }
   let(:other_peer_uuid) { '44444444-4444-4444-8444-444444444444' }
   let(:lock_file) { Tempfile.new('qbop-wireguard-rotation-spec') }
+  let(:old_instance_public_key) { Base64.strict_encode64('i' * 32) }
+  let(:old_instance_private_key) { Base64.strict_encode64('s' * 32) }
+  let(:old_peer_public_key) { Base64.strict_encode64('p' * 32) }
   let(:wireguard) do
     {
       instance: {
@@ -56,15 +59,15 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
   end
   let(:old_instance) do
     {
-      'pubkey' => 'old-instance-public-key',
-      'privkey' => 'old-instance-private-key',
+      'pubkey' => old_instance_public_key,
+      'privkey' => old_instance_private_key,
       'tunneladdress' => '10.3.0.2/32'
     }
   end
   let(:old_peer) do
     {
       'name' => 'proton-peer',
-      'pubkey' => 'old-peer-public-key',
+      'pubkey' => old_peer_public_key,
       'tunneladdress' => '0.0.0.0/0',
       'serveraddress' => '198.51.100.10',
       'serverport' => '51820',
@@ -84,8 +87,8 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     {
       'name' => 'proton-instance',
       'enabled' => enabled,
-      'pubkey' => 'old-instance-public-key',
-      'privkey' => 'old-instance-private-key',
+      'pubkey' => old_instance_public_key,
+      'privkey' => old_instance_private_key,
       'port' => '51821',
       'dns' => {},
       'tunneladdress' => selected_options(*tunnel_addresses),
@@ -103,7 +106,7 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     {
       'name' => 'proton-peer',
       'enabled' => enabled,
-      'pubkey' => 'old-peer-public-key',
+      'pubkey' => old_peer_public_key,
       'tunneladdress' => selected_options(*allowed_ips),
       'serveraddress' => '198.51.100.10',
       'serverport' => '51820',
@@ -113,7 +116,7 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     }
   end
 
-  def runtime_records(instance_public_key: 'old-instance-public-key', peer_public_key: 'old-peer-public-key')
+  def runtime_records(instance_public_key: old_instance_public_key, peer_public_key: old_peer_public_key)
     [
       { 'if' => 'wg0', 'type' => 'interface', 'public-key' => instance_public_key },
       { 'if' => 'wg0', 'type' => 'peer', 'public-key' => peer_public_key }
@@ -430,6 +433,146 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     end
   end
 
+  {
+    'missing instance private key' => { instance: 'privkey' },
+    'blank instance private key' => { instance: { 'privkey' => '' } },
+    'missing instance public key field' => { instance: 'pubkey' },
+    'malformed instance public key' => { instance: { 'pubkey' => 'synthetic-malformed-key' } },
+    'missing instance tunnel address field' => { instance: 'tunneladdress' },
+    'malformed instance address selections' => { instance: { 'tunneladdress' => { '10.3.0.2/32' => {} } } },
+    'instance tunnel address without a prefix' => { instance: { 'tunneladdress' => '10.3.0.2' } },
+    'instance prefix outside the IPv4 range' => { instance: { 'tunneladdress' => '10.3.0.2/33' } },
+    'missing peer name' => { peer: 'name' },
+    'null peer name' => { peer: { 'name' => nil } },
+    'invalid peer name' => { peer: { 'name' => 'peer with spaces' } },
+    'overlong peer name' => { peer: { 'name' => 'a' * 65 } },
+    'peer name sent as a list' => { peer: { 'name' => { 'name' => { 'selected' => 1 } } } },
+    'missing peer public key' => { peer: 'pubkey' },
+    'masked peer public key' => { peer: { 'pubkey' => '***' } },
+    'missing peer allowed IPs' => { peer: 'tunneladdress' },
+    'blank peer allowed IPs' => { peer: { 'tunneladdress' => { '' => { 'selected' => 1 } } } },
+    'peer allowed IPs with a dotted netmask' => { peer: { 'tunneladdress' => '10.2.0.0/255.255.0.0' } },
+    'peer allowed IPs with an empty list entry' => { peer: { 'tunneladdress' => '0.0.0.0/0,,::/0' } },
+    'peer allowed IPs with an invalid IPv6 prefix' => { peer: { 'tunneladdress' => '2001:db8::/129' } },
+    'missing peer instance association' => { peer: 'servers' },
+    'missing original peer endpoint' => { peer: 'serveraddress' },
+    'peer endpoint URL' => { peer: { 'serveraddress' => 'https://proton.test' } },
+    'malformed endpoint hostname' => { peer: { 'serveraddress' => 'proton..test.' } },
+    'peer endpoint hostname with a Unicode Kelvin sign' => { peer: { 'serveraddress' => "\u212A.example" } },
+    'peer endpoint hostname with a Unicode long s' => { peer: { 'serveraddress' => "\u017F.example" } },
+    'peer endpoint hostname with a trailing form feed' => { peer: { 'serveraddress' => "peer.example\f" } },
+    'peer endpoint consisting of a form feed' => { peer: { 'serveraddress' => "\f" } },
+    'peer endpoint address including a port' => { peer: { 'serveraddress' => '192.0.2.10:51820' } },
+    'missing original peer port' => { peer: 'serverport' },
+    'nonnumeric peer endpoint port' => { peer: { 'serverport' => 'invalid-port' } },
+    'zero peer endpoint port' => { peer: { 'serverport' => '0' } },
+    'negative peer endpoint port' => { peer: { 'serverport' => '-1' } },
+    'out-of-range peer endpoint port' => { peer: { 'serverport' => '65536' } },
+    'fractional peer endpoint port' => { peer: { 'serverport' => '51820.0' } },
+    'zero-padded peer endpoint port' => { peer: { 'serverport' => '051820' } }
+  }.each do |description, damage|
+    it "rejects a rollback snapshot with a #{description} before any disruptive operation" do
+      instance = alter_snapshot(instance_record, damage[:instance])
+      peer = alter_snapshot(peer_record, damage[:peer])
+      opnsense = instance_double(
+        Service::Opnsense, validate_wireguard_config: nil, wireguard_instance: instance, wireguard_peer: peer
+      )
+      expect(opnsense).not_to receive(:save_wireguard_instance)
+      expect(opnsense).not_to receive(:save_wireguard_peer)
+      expect(opnsense).not_to receive(:reconfigure_wireguard)
+
+      message = /rollback snapshot|adopted opnsense|dedicated to each other/
+      error = nil
+      expect do
+        rotation_for(opnsense).rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
+      end.to raise_error(described_class::Error, message) { |raised| error = raised }
+      expect(error.full_message).not_to include('synthetic-malformed-key', old_instance_private_key)
+      expect(error.message).not_to include('rollback completed')
+    end
+  end
+
+  it 'restores blank optional fields and verifies the original runtime key' do # rubocop:disable Metrics/BlockLength
+    blank_instance = { 'pubkey' => '', 'tunneladdress' => selected_options('') }
+    blank_peer = { 'serveraddress' => '', 'serverport' => '' }
+    opnsense = instance_double(
+      Service::Opnsense, validate_wireguard_config: nil, wireguard_instance: instance_record.merge(blank_instance),
+                         wireguard_peer: peer_record.merge(blank_peer)
+    )
+    expect_any_instance_of(Service::Helpers).to receive(:generate_wg_public_key).with(old_instance_private_key)
+                                                                                .and_return(old_instance_public_key)
+    expect(opnsense).to receive(:save_wireguard_instance).with(instance_uuid, 'enabled' => '0').ordered
+    expect(opnsense).to receive(:reconfigure_wireguard).ordered
+    expect(opnsense).to receive(:wireguard_runtime).ordered.and_return([])
+    expect(opnsense).to receive(:save_wireguard_peer).with(peer_uuid, new_peer).ordered
+    expect(opnsense).to receive(:save_wireguard_instance).with(
+      instance_uuid, new_instance.merge('tunneladdress' => '')
+    ).ordered.and_raise(Faraday::TimeoutError)
+    expect(opnsense).to receive(:save_wireguard_peer).with(peer_uuid, old_peer.merge(blank_peer)).ordered
+    expect(opnsense).to receive(:save_wireguard_instance).with(
+      instance_uuid, old_instance.merge('pubkey' => '', 'tunneladdress' => '')
+    ).ordered
+    expect(opnsense).to receive(:reconfigure_wireguard).ordered
+    expect(opnsense).to receive(:save_wireguard_instance).with(instance_uuid, 'enabled' => '1').ordered
+    expect(opnsense).to receive(:reconfigure_wireguard).ordered
+    expect(opnsense).to receive(:wireguard_runtime).ordered.and_return(runtime_records)
+
+    expect do
+      rotation_for(opnsense).rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
+    end.to raise_error(described_class::Error, /rollback completed/)
+  end
+
+  it 'makes no configuration writes when the original runtime public key cannot be derived' do
+    opnsense = instance_double(
+      Service::Opnsense, validate_wireguard_config: nil, wireguard_instance: instance_record.merge('pubkey' => ''),
+                         wireguard_peer: peer_record
+    )
+    allow_any_instance_of(Service::Helpers).to receive(:generate_wg_public_key)
+      .with(old_instance_private_key).and_return('error generating public key')
+    expect(opnsense).not_to receive(:save_wireguard_instance)
+    expect(opnsense).not_to receive(:save_wireguard_peer)
+    expect(opnsense).not_to receive(:reconfigure_wireguard)
+
+    expect do
+      rotation_for(opnsense).rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
+    end.to raise_error(described_class::Error, /rollback snapshot.*instance public key/)
+  end
+
+  {
+    'DNS with a trailing dot and minimum port' => ['Peer-1.example.', 1],
+    'a Punycode DNS label' => ['xn--bcher-kva.example', '51820'],
+    'IPv6 and maximum port' => ['2001:db8::1', '65535'],
+    'an address without a port' => ['198.51.100.10', ''],
+    'a port without an address' => ['', '51820'],
+    'null optional endpoint values' => [nil, nil]
+  }.each do |description, (address, port)|
+    it "restores an endpoint with #{description}" do
+      fields = { 'serveraddress' => address, 'serverport' => port }
+      opnsense = instance_double(
+        Service::Opnsense, validate_wireguard_config: nil, wireguard_instance: instance_record,
+                           wireguard_peer: peer_record.merge(fields)
+      )
+      allow(opnsense).to receive(:save_wireguard_instance)
+      allow(opnsense).to receive(:reconfigure_wireguard)
+      allow(opnsense).to receive(:wireguard_runtime).and_return([], runtime_records)
+      expect(opnsense).to receive(:save_wireguard_peer).with(peer_uuid, new_peer).and_raise(Faraday::TimeoutError)
+      expect(opnsense).to receive(:save_wireguard_peer).with(
+        peer_uuid, old_peer.merge('serveraddress' => address.to_s, 'serverport' => port.to_s)
+      )
+
+      expect do
+        rotation_for(opnsense).rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
+      end.to raise_error(described_class::Error, /rollback completed/)
+    end
+  end
+
+  def alter_snapshot(record, damage)
+    case damage
+    when String then record.reject { |field, _| field == damage }
+    when Hash then record.merge(damage)
+    else record
+    end
+  end
+
   it 'restores the original enabled state when the disable response is lost' do
     opnsense = instance_double(Service::Opnsense)
     stub_pair(opnsense)
@@ -515,7 +658,7 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
                      .rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
     end.to raise_error(described_class::Error) { |error|
       expect(error.message).to include('apply the wireguard configuration', 'HTTP 403', 'rollback completed')
-      expect(error.full_message).not_to include('private-response', 'test_api_secret', 'old-instance-private-key',
+      expect(error.full_message).not_to include('private-response', 'test_api_secret', old_instance_private_key,
                                                 'preserved-preshared-key', instance_uuid)
       expect(error.cause).to be_nil
     }

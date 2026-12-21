@@ -523,7 +523,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
   end
 
   def status_api_get(path)
-    @status_api_token ||= ApiKey.issue('status regression').token
+    @status_api_token ||= ApiKey.issue('status regression', scope: 'both').token
     Rack::MockRequest.new(@app).get(path, 'HTTP_AUTHORIZATION' => "Bearer #{@status_api_token}")
   end
 
@@ -567,7 +567,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     end
 
     def wireguard_api_import
-      @status_api_token ||= ApiKey.issue('WireGuard regression').token
+      @status_api_token ||= ApiKey.issue('WireGuard regression', scope: 'both').token
       revision = settings.integration_revision(:opnsense_interface_addr)
       Rack::MockRequest.new(@app).post(
         '/api/tools/wireguard-import',

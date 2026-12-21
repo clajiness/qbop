@@ -21,6 +21,33 @@ module Service
 
     class ImportError < IntegrationError; end
 
+    def self.valid_key?(value)
+      return false unless value.is_a?(String)
+
+      decoded = Base64.strict_decode64(value)
+      decoded.bytesize == 32 && Base64.strict_encode64(decoded) == value
+    rescue ArgumentError
+      false
+    end
+
+    def self.valid_endpoint_address?(address)
+      return true if address.match?(/\A[0-9A-Fa-f:.]+\z/) && valid_ip_network?(address)
+
+      hostname = address.delete_suffix('.')
+      return false if hostname.empty? || hostname.bytesize > 253
+
+      hostname.split('.', -1).all? do |label|
+        label.match?(/\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\z/)
+      end
+    end
+
+    def self.valid_ip_network?(value)
+      IPAddr.new(value)
+      true
+    rescue IPAddr::InvalidAddressError
+      false
+    end
+
     def self.peer_name_for(server_identifier)
       identifier = server_identifier.to_s
       error = 'unable to rename peer because a proton server identifier was not found in the configuration.'
@@ -50,10 +77,14 @@ module Service
     private
 
     def validate_config_text(config_text)
-      config = config_text.to_s.dup.force_encoding(Encoding::UTF_8)
+      raise ImportError.safe('paste or upload a protonvpn wireguard configuration') unless config_text.is_a?(String)
+      if config_text.bytesize > MAX_CONFIG_BYTES
+        raise ImportError.safe("configuration exceeds #{MAX_CONFIG_BYTES} bytes")
+      end
+
+      config = config_text.dup.force_encoding(Encoding::UTF_8)
       raise ImportError.safe('configuration must be valid UTF-8 text') unless config.valid_encoding?
       raise ImportError.safe('paste or upload a protonvpn wireguard configuration') if config.strip.empty?
-      raise ImportError.safe("configuration exceeds #{MAX_CONFIG_BYTES} bytes") if config.bytesize > MAX_CONFIG_BYTES
 
       config
     end
@@ -170,13 +201,9 @@ module Service
     end
 
     def validate_key(value, label)
-      decoded = Base64.strict_decode64(value)
-      valid = decoded.bytesize == 32 && Base64.strict_encode64(decoded) == value
-      raise ImportError.safe("#{label} is not a valid wireguard key") unless valid
+      raise ImportError.safe("#{label} is not a valid wireguard key") unless self.class.valid_key?(value)
 
       value
-    rescue ArgumentError, TypeError
-      raise ImportError.safe("#{label} is not a valid wireguard key"), cause: nil
     end
 
     def derive_public_key(private_key)
@@ -188,7 +215,7 @@ module Service
 
     def validate_network_list(value, label)
       validate_list(value, label) do |item|
-        item.include?('/') && valid_ip_network?(item)
+        item.include?('/') && self.class.valid_ip_network?(item)
       end
     end
 
@@ -200,37 +227,15 @@ module Service
       items
     end
 
-    def valid_ip_network?(value)
-      IPAddr.new(value)
-      true
-    rescue IPAddr::InvalidAddressError
-      false
-    end
-
     def validate_endpoint(value)
       match = value.match(/\A\[([^\]]+)\]:(\d+)\z/) || value.match(/\A([^:]+):(\d+)\z/)
       raise ImportError.safe('Peer endpoint must include an address and port') unless match
 
       address = match[1]
       port = validate_port(match[2])
-      raise ImportError.safe('Peer endpoint address is invalid') unless valid_endpoint_address?(address)
+      raise ImportError.safe('Peer endpoint address is invalid') unless self.class.valid_endpoint_address?(address)
 
       [address, port]
-    end
-
-    def valid_endpoint_address?(address)
-      return true if valid_ip_address?(address)
-
-      hostname = address.delete_suffix('.')
-      return false if hostname.empty? || hostname.length > 253
-
-      hostname.split('.').all? do |label|
-        label.match?(/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/i)
-      end
-    end
-
-    def valid_ip_address?(value)
-      !value.include?('/') && valid_ip_network?(value)
     end
 
     def validate_port(value)

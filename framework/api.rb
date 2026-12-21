@@ -1,6 +1,5 @@
 require_relative '../service/port_source'
 require_relative '../service/synchronization_configuration'
-require 'base64'
 
 require_relative '../service/opnsense'
 require_relative '../service/proton_wireguard'
@@ -20,9 +19,13 @@ module Framework
       def authenticate_api_key!
         authorization = headers['Authorization']
         token = authorization&.match(/\ABearer[ \t]+(\S+)\z/i)&.captures&.first
-        return if ApiKey.authenticate(token)
+        api_key = ApiKey.authenticate(token)
+        error!({ 'error' => 'unauthorized' }, 401, 'WWW-Authenticate' => 'Bearer realm="qbop"') unless api_key
 
-        error!({ 'error' => 'unauthorized' }, 401, 'WWW-Authenticate' => 'Bearer realm="qbop"')
+        # Grape handles automatic OPTIONS and method rejection without executing a route.
+        return if env.key?(Grape::Env::GRAPE_ALLOWED_METHODS) || api_key.allows?(route_setting(:api_key_scope))
+
+        error!({ 'error' => 'insufficient scope' }, 403)
       end
 
       def require_wireguard_import_available!
@@ -44,32 +47,28 @@ module Framework
         { 'configured_port_source' => configured.port_source, 'restart_required' => true }
       end
 
-      def derive_wireguard_public_key! # rubocop:disable Metrics/AbcSize
-        query = Rack::Utils.parse_nested_query(request.query_string)
-        if query.key?('private_key') || query.key?('private-key')
+      def derive_wireguard_public_key! # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+        if request.GET.keys.intersect?(%w[private_key private-key])
           error!({ 'error' => 'private_key must be provided in the JSON request body' }, 422)
         end
 
-        private_key = params['private_key'].to_s.strip
-        error!({ 'error' => 'private_key is required' }, 422) if private_key.empty?
-        error!({ 'error' => 'private_key is not a valid wireguard key' }, 422) unless valid_wireguard_key?(private_key)
+        private_key = request.POST['private_key']
+        private_key = private_key.strip if private_key.is_a?(String)
+        error!({ 'error' => 'private_key is required' }, 422) if private_key.nil? || private_key == ''
+        unless Service::ProtonWireguard.valid_key?(private_key)
+          error!({ 'error' => 'private_key is not a valid wireguard key' }, 422)
+        end
 
         public_key = Service::Helpers.new.generate_wg_public_key(private_key)
-        return public_key if valid_wireguard_key?(public_key)
+        return public_key if Service::ProtonWireguard.valid_key?(public_key)
 
         error!({ 'error' => 'could not derive wireguard public key' }, 422)
-      end
-
-      def valid_wireguard_key?(value)
-        decoded = Base64.strict_decode64(value)
-        decoded.bytesize == 32 && Base64.strict_encode64(decoded) == value
-      rescue ArgumentError, TypeError
-        false
       end
     end
 
     before { authenticate_api_key! }
 
+    route_setting :api_key_scope, 'read'
     get '/stats' do # rubocop:disable Metrics/BlockLength
       helpers = Service::Helpers.new
       stats = Stat.by_source_name
@@ -113,17 +112,7 @@ module Framework
         } }.merge(synchronization_pending_metadata)
     end
 
-    # Deprecated: use POST /api/tools/pubkey so private keys are sent in the request body.
-    get '/tools/pubkey' do
-      helpers = Service::Helpers.new
-
-      public_key = helpers.generate_wg_public_key(params['private-key']&.strip)
-
-      {
-        'public_key' => public_key
-      }
-    end
-
+    route_setting :api_key_scope, 'wireguard'
     post '/tools/pubkey' do
       status 200
       {
@@ -131,6 +120,7 @@ module Framework
       }
     end
 
+    route_setting :api_key_scope, 'wireguard'
     get '/tools/wireguard-targets' do
       require_wireguard_import_available!
       config, revision = Service::Helpers.new.wireguard_connection
@@ -141,15 +131,19 @@ module Framework
       error!({ 'error' => Service::IntegrationError.describe(e) }, 422)
     end
 
+    route_setting :api_key_scope, 'wireguard'
     post '/tools/wireguard-import' do
+      error!({ 'error' => 'config must be provided in the request body' }, 422) if request.GET.key?('config')
+
       require_wireguard_import_available!
-      config = Service::Helpers.new.wireguard_config(expected_revision: params['destination_revision'].to_s)
-      wireguard = Service::ProtonWireguard.new.import(params['config'])
+      input = request.POST
+      config = Service::Helpers.new.wireguard_config(expected_revision: input['destination_revision'].to_s)
+      wireguard = Service::ProtonWireguard.new.import(input['config'])
       result = Service::ProtonWireguardRotation.new(config).rotate(
         wireguard,
-        instance_uuid: params['instance_uuid'].to_s.strip,
-        peer_uuid: params['peer_uuid'].to_s.strip,
-        rename_peer: Service::Helpers.new.true?(params['rename_peer'])
+        instance_uuid: input['instance_uuid'].to_s.strip,
+        peer_uuid: input['peer_uuid'].to_s.strip,
+        rename_peer: Service::Helpers.new.true?(input['rename_peer'])
       )
 
       status 200
@@ -160,6 +154,7 @@ module Framework
       error!({ 'error' => Service::IntegrationError.describe(e) }, 422)
     end
 
+    route_setting :api_key_scope, 'read'
     get '/tools/public-ip' do
       helpers = Service::Helpers.new
       service = params['service']&.strip&.downcase
@@ -178,6 +173,7 @@ module Framework
       end
     end
 
+    route_setting :api_key_scope, 'read'
     get '/logs' do
       helpers = Service::Helpers.new
 
@@ -191,6 +187,7 @@ module Framework
       { 'log_lines' => log_lines.map(&:strip) }
     end
 
+    route_setting :api_key_scope, 'read'
     get '/history' do # rubocop:disable Metrics/BlockLength
       helpers = Service::Helpers.new
       page = helpers.validate_page(params['page'])
@@ -227,6 +224,7 @@ module Framework
     end
 
     # Keep legacy env_variables representations for fields that report raw ENV values.
+    route_setting :api_key_scope, 'read'
     get '/about' do # rubocop:disable Metrics/BlockLength
       helpers = Service::Helpers.new
       settings = Service::Settings.new
@@ -263,6 +261,7 @@ module Framework
         } }
     end
 
+    route_setting :api_key_scope, 'read'
     get '/health' do
       helpers = Service::Helpers.new
       stats = Stat.by_source_name
@@ -287,6 +286,7 @@ module Framework
       { 'port_source' => port_source, 'health' => health }.merge(synchronization_pending_metadata)
     end
 
+    route_setting :api_key_scope, 'read'
     get '/notifications' do
       notification = Notification[name: 'update_available']
 

@@ -609,6 +609,46 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.body).not_to include('distinctive-private-config-value')
   end
 
+  it 'rejects private configuration and private keys supplied through the browser query string' do
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+    expect_any_instance_of(Service::Helpers).not_to receive(:generate_wg_public_key)
+
+    requests = {
+      '/wireguard-import?wireguardconfig=synthetic-query-secret' => 'wireguardconfig=body-value',
+      '/wireguard-import?wireguardfile=synthetic-query-secret' => 'wireguardconfig=body-value',
+      '/pubkey?privatekey=synthetic-query-secret' => 'privatekey=body-value'
+    }
+    requests.each do |path, body|
+      response = web_request.post(path, input: body)
+      expect(response.status).to eq(422)
+      expect(response['cache-control']).to eq('private, no-store')
+      expect(response.body).not_to include('synthetic-query-secret', 'body-value')
+    end
+  end
+
+  it 'enforces the same 16 KiB configuration limit for uploaded files and pasted text' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
+    allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_return(instances: [], peers: [])
+    expect(Service::ProtonWireguardRotation).not_to receive(:new)
+    config = 'x' * (Service::ProtonWireguard::MAX_CONFIG_BYTES + 1)
+    form = { destination_revision: wireguard_revision }
+    upload = Rack::Multipart::UploadedFile.new(
+      nil, 'text/plain', false, filename: 'proton.conf', io: StringIO.new(config)
+    )
+    multipart = Rack::Multipart.build_multipart(form.merge(wireguardfile: upload))
+
+    content_type = "multipart/form-data; boundary=#{Rack::Multipart::MULTIPART_BOUNDARY}"
+    responses = [
+      web_request.post('/wireguard-import', input: URI.encode_www_form(form.merge(wireguardconfig: config))),
+      web_request.post('/wireguard-import', input: multipart, 'CONTENT_TYPE' => content_type)
+    ]
+    responses.each do |response|
+      expect(response.body).to include('configuration exceeds 16384 bytes')
+      expect(response.body).not_to include(config)
+    end
+  end
+
   it 'does not render a pasted private configuration after a successful rename' do # rubocop:disable Metrics/BlockLength
     Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     submitted_config = '[Interface] distinctive-success-private-config-value'
