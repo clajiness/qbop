@@ -113,7 +113,7 @@ GEM
     net-smtp (0.5.2)
       net-protocol
     nio4r (2.7.5)
-    omniauth (2.4.2)
+    omniauth (2.4.3)
       hashie (>= 3.5.2)
       logger
       rack (>= 2.2.8)
@@ -265,7 +265,7 @@ DEPENDENCIES
   grape (~> 3.2, >= 3.2.1)
   json (~> 3.3.0)
   logger (~> 1.7)
-  omniauth (~> 2.3, >= 2.3.1)
+  omniauth (~> 2.3, >= 2.4.3)
   omniauth_openid_connect (~> 0.8.2)
   open3 (~> 0.3.1)
   puma (~> 8.2)
@@ -332,7 +332,7 @@ CHECKSUMS
   net-protocol (0.4.0) sha256=f9f90c8c6f64794a45160bf422177a336db12809de3beeeaa26b88fcd2e8c853
   net-smtp (0.5.2) sha256=35103cc04d6b2d94632f9928ede07483c24b70b9c0db1f231fea43909b678f3c
   nio4r (2.7.5) sha256=6c90168e48fb5f8e768419c93abb94ba2b892a1d0602cb06eef16d8b7df1dca1
-  omniauth (2.4.2) sha256=c2c94fa578de19a4eb90150c96cd80c316ceb6e067d4fd1c7921048dcc882a65
+  omniauth (2.4.3) sha256=c71ae97f1efaa14aca180d2a5c4bc062ec2ead1c062b4d6f01f381c084d8ce1d
   omniauth_openid_connect (0.8.2) sha256=28f5ae421935b70b12b68c38f4e483ed350881280d4a1ff7efe880c57fed88cb
   open3 (0.3.1) sha256=6685b0cc22ba79d41dd44abd7d2988c37bf6bd052295352498f5057b1f034cad
   openid_connect (2.5.0) sha256=659aff8edce0907798e3f6837e5f27ae2937ae8735216f3e900ab8daa29e39c4

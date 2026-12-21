@@ -7,7 +7,7 @@ gem 'faraday', '~> 2.15', '>= 2.16.0'
 gem 'grape', '~> 3.2', '>= 3.2.1'
 gem 'json', '~> 3.3.0'
 gem 'logger', '~> 1.7'
-gem 'omniauth', '~> 2.3', '>= 2.3.1', require: false
+gem 'omniauth', '~> 2.3', '>= 2.4.3', require: false
 gem 'omniauth_openid_connect', '~> 0.8.2', require: false
 gem 'open3', '~> 0.3.1'
 gem 'puma', '~> 8.2'
