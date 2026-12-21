@@ -73,6 +73,19 @@ class Source < Sequel::Model # rubocop:disable Style/Documentation
   end
 
   # Target apply state, currently used only by OPNsense.
+  def select_opnsense_target(target)
+    state = counter
+    current = state.opnsense_target
+    return if current == target
+
+    pending = JSON.parse(state.opnsense_inactive_pending_applies || '{}')
+    pending[current] = [pending_apply_port, pending_apply_transition_ids] if current && pending_apply_port
+    port, transition_ids = pending.delete(target)
+    state.update(opnsense_target: target, attempt: 0, change: false, pending_apply_port: port,
+                 pending_apply_transition_ids: transition_ids && JSON.generate(transition_ids),
+                 opnsense_inactive_pending_applies: pending.empty? ? nil : JSON.generate(pending))
+  end
+
   def pending_apply_port
     counter.pending_apply_port
   end

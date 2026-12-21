@@ -24,7 +24,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
       qbit_addr: 'https://qbittorrent.local',
       qbit_user: 'test_user',
       qbit_pass: 'test_pass',
-      qbit_ssl_verify: false
+      qbit_ssl_verify: true
     }
   end
 
@@ -37,7 +37,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
 
     expect(Faraday).to have_received(:new).with(
       url: 'https://qbittorrent.local',
-      ssl: { verify: false },
+      ssl: { verify: true, verify_hostname: true },
       request: described_class::REQUEST_TIMEOUT
     )
   end
@@ -83,7 +83,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
 
       cookie = described_class.new(config).qbt_auth_login
 
-      expect(request.url_path).to eq('/api/v2/auth/login')
+      expect(request.url_path).to eq('api/v2/auth/login')
       expect(request.headers['Content-Type']).to eq('application/x-www-form-urlencoded')
       expect(request.body).to eq('username=test_user&password=test_pass')
       expect(cookie).to eq('SID=test_sid')
@@ -101,7 +101,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
       expect(qbit).not_to receive(:qbt_auth_login)
 
       expect(qbit.qbt_app_preferences).to eq(12_345)
-      expect(request.url_path).to eq('/api/v2/app/preferences')
+      expect(request.url_path).to eq('api/v2/app/preferences')
       expect(request.headers['Authorization']).to eq('Bearer qbt_test_key')
       expect(request.headers).not_to have_key('Cookie')
     end
@@ -142,7 +142,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
 
       described_class.new(config).qbt_app_set_preferences(54_321)
 
-      expect(request.url_path).to eq('/api/v2/app/setPreferences')
+      expect(request.url_path).to eq('api/v2/app/setPreferences')
       expect(request.headers['Authorization']).to eq('Bearer qbt_test_key')
       expect(request.headers['Content-Type']).to eq('application/x-www-form-urlencoded')
       expect(request.body).to eq('json=%7B%22listen_port%22%3A54321%7D')

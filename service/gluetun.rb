@@ -1,5 +1,4 @@
-require_relative 'integration_error'
-require_relative 'gluetun_url'
+require_relative 'integration_http'
 
 module Service
   # Observes a single forwarded port through Gluetun's control API.
@@ -12,6 +11,8 @@ module Service
       @conn = faraday_conn(config)
     rescue PortError
       raise
+    rescue IntegrationError => e
+      raise PortError.safe(IntegrationError.describe(e)), cause: nil
     rescue StandardError => e
       raise PortError.safe("Gluetun configuration failed (#{e.class})"), cause: nil
     end
@@ -37,28 +38,19 @@ module Service
     private
 
     def faraday_conn(config)
-      Faraday.new(
-        url: base_url(config[:gluetun_addr]),
-        ssl: { verify: config[:gluetun_ssl_verify] },
-        request: REQUEST_TIMEOUT
-      ) { |faraday| authenticate(faraday, config) }
-    end
-
-    def base_url(address)
-      uri = GluetunUrl.parse(address)
-      uri.user = nil
-      uri.to_s
-    rescue GluetunUrl::InvalidBaseUrl => e
-      raise PortError.safe(IntegrationError.describe(e)), cause: nil
+      IntegrationHttp.connection(
+        config[:gluetun_addr],
+        setting: 'GLUETUN_ADDR', timeout: REQUEST_TIMEOUT, verify: config[:gluetun_ssl_verify], allow_userinfo: true
+      ) do |faraday|
+        authenticate(faraday, config)
+      end
     end
 
     def authenticate(faraday, config)
-      # Use only the explicit authentication settings.
-      faraday.headers.delete('Authorization')
       api_key, user, password = config.values_at(:gluetun_api_key, :gluetun_user, :gluetun_pass)
       if !api_key.to_s.strip.empty?
         validate_credential(api_key, 'GLUETUN_API_KEY')
-        faraday.headers['X-API-Key'] = api_key
+        faraday.headers['X-API-Key'] = api_key.dup.freeze
       else
         authenticate_basic(faraday, user, password)
       end
@@ -75,7 +67,7 @@ module Service
 
       validate_credential(user, 'GLUETUN_USER')
       validate_credential(password, 'GLUETUN_PASS')
-      faraday.request :authorization, :basic, user, password
+      faraday.headers['Authorization'] = Faraday::Utils.basic_header_from(user, password)
     end
 
     def blank_credential?(value)

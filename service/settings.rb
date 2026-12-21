@@ -2,13 +2,15 @@ require_relative 'settings_validation'
 require_relative 'settings_encryption'
 require_relative 'settings_resolution'
 require_relative 'settings_metadata'
+require_relative 'integration_destinations'
 
 module Service
-  # Resolves supported settings once per instance; only set/delete change stored overrides.
+  # Resolves settings and coordinates transactional writes to integration overrides.
   class Settings # rubocop:disable Metrics/ClassLength
     ValidationError = SettingsValidation::ValidationError
     ConfigurationError = SettingsEncryption::ConfigurationError
     Resolution = SettingsResolution
+    Destinations = IntegrationDestinations
 
     DEFINITIONS = {
       loop_freq: { environment: %w[LOOP_FREQ], name: 'loop_freq', default: 45, blank_is_absent: true,
@@ -29,21 +31,21 @@ module Service
                        preserve_blank: true, write: :boolean },
       gluetun_addr: { environment: %w[GLUETUN_ADDR], name: 'gluetun_addr', default: 'http://gluetun:8000',
                       blank_is_absent: true, write: :url },
-      gluetun_ssl_verify: { environment: %w[GLUETUN_SSL_VERIFY], name: 'gluetun_ssl_verify', default: false,
+      gluetun_ssl_verify: { environment: %w[GLUETUN_SSL_VERIFY], name: 'gluetun_ssl_verify', default: true,
                             blank_is_absent: true, read: :boolean, write: :boolean },
       opnsense_skip: { environment: %w[OPN_SKIP], name: 'opnsense_skip', default: 'false', blank_is_absent: true,
                        preserve_blank: true, write: :boolean },
       opnsense_interface_addr: { environment: %w[OPN_INTERFACE_ADDR], name: 'opnsense_interface_addr', default: nil,
-                                 blank_is_absent: true, preserve_blank: true, write: :url, root_url: true },
+                                 blank_is_absent: true, preserve_blank: true, write: :url },
       opnsense_alias_name: { environment: %w[OPN_ALIAS_NAME OPN_PROTON_ALIAS_NAME], name: 'opnsense_alias_name',
                              default: nil, blank_is_absent: true, write: :text },
-      opnsense_ssl_verify: { environment: %w[OPN_SSL_VERIFY], name: 'opnsense_ssl_verify', default: false,
+      opnsense_ssl_verify: { environment: %w[OPN_SSL_VERIFY], name: 'opnsense_ssl_verify', default: true,
                              blank_is_absent: true, read: :boolean, write: :boolean },
       qbit_skip: { environment: %w[QBIT_SKIP], name: 'qbit_skip', default: 'false', blank_is_absent: true,
                    preserve_blank: true, write: :boolean },
       qbit_addr: { environment: %w[QBIT_ADDR], name: 'qbit_addr', default: nil, blank_is_absent: true,
-                   preserve_blank: true, write: :url, root_url: true },
-      qbit_ssl_verify: { environment: %w[QBIT_SSL_VERIFY], name: 'qbit_ssl_verify', default: false,
+                   preserve_blank: true, write: :url },
+      qbit_ssl_verify: { environment: %w[QBIT_SSL_VERIFY], name: 'qbit_ssl_verify', default: true,
                          blank_is_absent: true, read: :boolean, write: :boolean },
       gluetun_api_key: { environment: %w[GLUETUN_API_KEY], name: 'gluetun_api_key', default: nil,
                          blank_is_absent: true, write: :secret, secret: true },
@@ -124,18 +126,113 @@ module Service
       printer.text(inspect)
     end
 
-    def set(key, value)
+    def set(key, value, revision: nil)
       definition = write_definition(key)
-      persist(definition, canonical_database_value(definition, value))
+      change_integration_setting(key, revision:) { persist(definition, canonical_database_value(definition, value)) }
       @resolutions.delete(key)
       resolve(key)
     end
 
-    def delete(key)
+    def delete(key, revision: nil)
       definition = write_definition(key)
-      Setting.where(name: definition.fetch(:name)).delete
+      change_integration_setting(key, revision:, deleting: true) { Setting.where(name: definition.fetch(:name)).delete }
       @resolutions.delete(key)
       resolve(key)
+    end
+
+    def integration_revisions
+      names = Destinations::CREDENTIALS.keys.flat_map { |address| revision_names(address) }
+      rows = Setting.where(name: names).select_hash(:name, :value)
+      Destinations::CREDENTIALS.keys.to_h { |address| [address, integration_revision(address, rows)] }
+    end
+
+    def integration_revision(address, rows = nil)
+      rows ||= Setting.where(name: revision_names(address)).select_hash(:name, :value)
+      persisted = rows.values_at(*revision_names(address))
+      environment = Destinations.keys(address).map { |key| environment_selection(DEFINITIONS.fetch(key)) }
+      Destinations.revision(address, [persisted, environment])
+    end
+
+    # Keep the revision, effective URL and credentials in one SQLite snapshot.
+    def integration_connection(address, expected_revision: nil)
+      Setting.db.transaction(mode: :immediate) do
+        check_integration_revision!(address, expected_revision) unless expected_revision.nil?
+        config = integration_values(address)
+        bind_integration!(address, config)
+        [config, integration_revision(address)]
+      end
+    end
+
+    # Call inside the transaction that resolved config. Rewrite only the client's private snapshot.
+    def bind_integration!(address, config)
+      return unless credentials_present?(address)
+
+      value = config[address]
+      return unless Destinations.identity(address, value)
+
+      binding = existing_binding(address, value)
+      effective_url = Destinations.effective_url(address, value, binding)
+      unless binding['destination'] == Destinations.identity(address, effective_url)
+        Destinations.confirmation_required!(address)
+      end
+
+      config[address] = effective_url.freeze
+      write_binding(address, binding) unless binding_record(address)['destination']
+    end
+
+    def integration_values(address, stored_values: nil)
+      stored_values = decrypt_integration_rows(address, stored_values) if stored_values
+      Destinations.keys(address).to_h do |key|
+        [key, resolve_setting(DEFINITIONS.fetch(key), stored_values:).value]
+      end
+    end
+
+    def integration_storage(address)
+      metadata = [Destinations.binding_key(address), Destinations.previous_key(address)]
+      names = Destinations.keys(address).map(&:to_s) + metadata
+      Setting.where(name: names).select_hash(:name, :value)
+    end
+
+    def previous_integrations
+      names = Destinations::CREDENTIALS.keys.to_h { |address| [Destinations.previous_key(address), address] }
+      Setting.where(name: names.keys).select_map(:name).map { |name| names.fetch(name) }
+    end
+
+    def environment_managed?(key)
+      !!environment_selection(DEFINITIONS.fetch(key), include_value: false)
+    end
+
+    def integration_label(key) = DEFINITIONS.fetch(key).fetch(:environment).first
+
+    def canonical_integration_value(key, value)
+      SettingsValidation.canonical_value(DEFINITIONS.fetch(key), value)
+    end
+
+    def check_integration_revision!(address, expected)
+      Destinations.check_revision!(integration_revision(address), expected)
+    end
+
+    # Only the migration service calls this, after validating the candidate outside the transaction.
+    def activate_integration!(address, plan)
+      stored = plan.stored.merge(encrypt_replacements(plan.replacements))
+      integration_override_names(address).each { |name| replace_row(name, stored[name]) }
+      replace_row(Destinations.previous_key(address), JSON.generate(plan.backup))
+      write_binding(address, plan.binding)
+      @resolutions.clear
+    end
+
+    def discard_previous_integration!(address, revision:)
+      Setting.db.transaction(mode: :immediate) do
+        check_integration_revision!(address, revision)
+        replace_row(Destinations.previous_key(address), nil)
+        write_binding(address, binding_record(address))
+      end
+    end
+
+    def current_integration_backup(address, rows)
+      # The configured ENV address may already be a candidate. Only established data belongs in the backup.
+      { 'values' => rows.slice(*integration_override_names(address)),
+        'binding' => existing_binding(address, rows[address.to_s]) }
     end
 
     def self.validate_loop_frequency(value)
@@ -149,6 +246,108 @@ module Service
     end
 
     private
+
+    def encrypt_replacements(replacements)
+      replacements.to_h { |key, value| [key.to_s, canonical_database_value(DEFINITIONS.fetch(key), value)] }
+    end
+
+    def decrypt_integration_rows(address, rows)
+      plaintext = rows.dup
+      Destinations::CREDENTIALS.fetch(address).each do |key|
+        name = key.to_s
+        next unless rows.key?(name) && !environment_managed?(key)
+
+        plaintext[name] = encryption.decrypt(name, rows.fetch(name))
+      end
+      plaintext
+    end
+
+    def change_integration_setting(key, revision:, deleting: false)
+      address_key = Destinations.address_key(key)
+      return yield unless address_key
+
+      Setting.db.transaction(mode: :immediate) do
+        check_integration_revision!(address_key, revision) unless revision.nil?
+        binding, had_credentials = binding_before_write(address_key)
+        yield
+        update_integration_binding(address_key, key, binding, had_credentials:, deleting:)
+      end
+    rescue IntegrationError => e
+      raise ValidationError, IntegrationError.describe(e), cause: nil
+    end
+
+    def binding_before_write(address)
+      if credentials_present?(address)
+        value = resolve_setting(DEFINITIONS.fetch(address)).value
+        [existing_binding(address, value), true]
+      else
+        [binding_record(address), false]
+      end
+    end
+
+    def update_integration_binding(address, key, binding, had_credentials:, deleting:)
+      if !credentials_present?(address)
+        binding = {}
+      elsif key == address || (Destinations::CREDENTIALS.fetch(address).include?(key) && !deleting)
+        binding = validate_settings_destination(address, binding, had_credentials:)
+      end
+      write_binding(address, binding)
+    end
+
+    def validate_settings_destination(address, binding, had_credentials:)
+      value = resolve_setting(DEFINITIONS.fetch(address)).value
+      effective = Destinations.effective_url(address, value, binding)
+      identity = Destinations.identity(address, effective)
+      return binding unless identity
+      return { 'destination' => identity } unless had_credentials
+      return binding if binding['destination'] == identity
+
+      Destinations.confirmation_required!(address)
+    end
+
+    def credentials_present?(address)
+      Destinations::CREDENTIALS.fetch(address).any? do |key|
+        environment_managed?(key) || database_value_present?(key)
+      end
+    end
+
+    def existing_binding(address, value)
+      binding = binding_record(address)
+      return binding if binding['destination']
+
+      configured = Destinations.identity(address, value)
+      saved = Setting[name: address.to_s]&.value
+      return binding unless configured && configured == Destinations.identity(address, saved)
+
+      legacy = Destinations.identity(address, Destinations.legacy_url(address, saved))
+      binding.merge('destination' => legacy, 'legacy_address' => configured)
+    end
+
+    def binding_record(address)
+      Destinations.record(Setting[name: Destinations.binding_key(address)]&.value)
+    end
+
+    def write_binding(address, binding)
+      return if binding.empty? && !Setting[name: Destinations.binding_key(address)]
+
+      replace_row(Destinations.binding_key(address), JSON.generate(binding.merge('revision' => SecureRandom.hex(16))))
+    end
+
+    def revision_names(address)
+      [address.to_s, *Destinations::OPTIONS.fetch(address).map(&:to_s), Destinations.binding_key(address)]
+    end
+
+    def integration_override_names(address)
+      [address, *Destinations::CREDENTIALS.fetch(address)].map(&:to_s)
+    end
+
+    def replace_row(name, value)
+      if value.nil?
+        Setting.where(name:).delete
+      else
+        Setting.dataset.insert_conflict(target: :name, update: { value: }).insert(name:, value:)
+      end
+    end
 
     def write_definition(key)
       DEFINITIONS.fetch(key) { raise ValidationError, 'Unsupported setting key.', cause: nil }
@@ -210,7 +409,16 @@ module Service
       canonical = SettingsValidation.canonical_value(definition, value)
       return canonical unless definition[:secret]
 
-      encryption.encrypt(definition.fetch(:name), canonical) { Setting.where(name: SECRET_NAMES).any? }
+      encryption.encrypt(definition.fetch(:name), canonical) { encrypted_credentials_present? }
+    end
+
+    def encrypted_credentials_present?
+      return true if Setting.where(name: SECRET_NAMES).any?
+
+      names = Destinations::CREDENTIALS.keys.map { |address| Destinations.previous_key(address) }
+      Setting.where(name: names).select_map(:value).any? do |value|
+        (JSON.parse(value).fetch('values').keys & SECRET_NAMES).any?
+      end
     end
 
     def persist(definition, value)

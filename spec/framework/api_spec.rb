@@ -26,6 +26,9 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   def api_post(path, body, token: @api_token, scheme: 'Bearer')
+    if path == '/api/tools/wireguard-import' && body.key?(:config)
+      body = { destination_revision: Service::Settings.new.integration_revision(:opnsense_interface_addr) }.merge(body)
+    end
     headers = token ? { 'HTTP_AUTHORIZATION' => "#{scheme} #{token}" } : {}
     Rack::MockRequest.new(app).post(
       path,
@@ -176,8 +179,8 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       'log_lines' => nil, 'log_reverse' => false, 'log_to_stdout' => false,
       'gluetun_addr' => 'https://gluetun/control/', 'gluetun_ssl_verify' => true,
       'opn_skip' => false, 'opn_interface_addr' => nil, 'opn_alias_name' => 'stored_alias',
-      'opn_proton_alias_name' => nil, 'opn_ssl_verify' => false,
-      'qbit_skip' => false, 'qbit_addr' => nil, 'qbit_ssl_verify' => false,
+      'opn_proton_alias_name' => nil, 'opn_ssl_verify' => true,
+      'qbit_skip' => false, 'qbit_addr' => nil, 'qbit_ssl_verify' => true,
       'gluetun_api_key' => '***', 'gluetun_user' => '***', 'gluetun_pass' => '***',
       'opn_api_key' => '***', 'opn_api_secret' => '***', 'qbit_api_key' => '***', 'qbit_pass' => '***'
     )
@@ -188,11 +191,11 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   it 'preserves unset ENV representations and historically effective defaults without creating settings rows' do
     expect(response_json(api_get('/api/about'))['env_variables']).to include(
       'ui_mode' => nil, 'required_attempts' => nil, 'log_lines' => nil,
-      'opn_skip' => false, 'opn_interface_addr' => nil, 'opn_ssl_verify' => false,
-      'qbit_skip' => false, 'qbit_addr' => nil, 'qbit_ssl_verify' => false,
+      'opn_skip' => false, 'opn_interface_addr' => nil, 'opn_ssl_verify' => true,
+      'qbit_skip' => false, 'qbit_addr' => nil, 'qbit_ssl_verify' => true,
       'log_reverse' => false, 'log_to_stdout' => false, 'opn_alias_name' => nil, 'opn_proton_alias_name' => nil,
       'loop_freq' => 45, 'proton_gateway' => '10.2.0.1', 'port_source' => 'proton',
-      'gluetun_addr' => 'http://gluetun:8000', 'gluetun_ssl_verify' => false
+      'gluetun_addr' => 'http://gluetun:8000', 'gluetun_ssl_verify' => true
     )
     expect(Setting.count).to eq(0)
   end
@@ -220,8 +223,8 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       expect(response_json(api_get('/api/about'))['env_variables']).to include(
         'ui_mode' => blank, 'required_attempts' => blank, 'log_lines' => blank,
         'log_reverse' => false, 'log_to_stdout' => false, 'opn_skip' => false,
-        'opn_interface_addr' => blank, 'opn_ssl_verify' => false, 'qbit_skip' => false,
-        'qbit_addr' => blank, 'qbit_ssl_verify' => false
+        'opn_interface_addr' => blank, 'opn_ssl_verify' => true, 'qbit_skip' => false,
+        'qbit_addr' => blank, 'qbit_ssl_verify' => true
       )
       expect(Setting.count).to eq(0)
     end
@@ -545,7 +548,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'returns selectable OPNsense WireGuard targets' do
-    ENV['OPN_SKIP'] = 'false'
+    ENV.update('OPN_SKIP' => 'false', 'OPN_INTERFACE_ADDR' => 'https://firewall.test')
     targets = {
       instances: [{ uuid: '11111111-1111-4111-8111-111111111111', name: 'proton-instance' }],
       peers: [{ uuid: '22222222-2222-4222-8222-222222222222', name: 'proton-peer' }]
@@ -802,7 +805,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(body.dig('about', 'schema_version')).to eq('unknown')
     expect(body.dig('env_variables', 'loop_freq')).to eq(45)
     expect(body.dig('env_variables', 'proton_gateway')).to eq('10.2.0.1')
-    expect(body.dig('env_variables', 'opn_ssl_verify')).to eq(false)
+    expect(body.dig('env_variables', 'opn_ssl_verify')).to eq(true)
     expect(body['env_variables'].keys).not_to include(
       'basic_auth_enabled', 'basic_auth_user', 'basic_auth_pass'
     )

@@ -132,13 +132,44 @@ qbop encrypts integration API keys, usernames, and passwords saved in SQLite wit
 
 If the key is missing, corrupt, or mismatched, restore the original from backup. Login and Settings remain available, but synchronization and credential replacement can fail until recovery.
 
-If you cannot recover the original key, clear **every saved integration credential, including usernames**, in Settings. After clearing them, stop qbop and remove any corrupt settings key file. Start qbop, re-enter the credentials, then restart to apply them. qbop reuses a valid settings key or generates one when the key file and dependent records are both absent. Keep the browser session secret separate.
+If you cannot recover the original key, clear every saved integration credential, including usernames, and use **Discard previous settings** for any retained integration configurations. Then stop qbop and remove the corrupt settings key file. Start qbop, re-enter the credentials, then restart to apply them. qbop reuses a valid settings key or generates one when the key file and dependent records are both absent. Keep the browser session secret separate.
+
+### Integration URLs and HTTPS upgrades
+
+Gluetun, OPNsense and qBittorrent accept HTTP(S) base URLs with private IP addresses, DNS names, bracketed IPv6 literals and reverse-proxy path prefixes. For example, `https://[fd00::5]:8443/proxy/qbit/` sends qBittorrent API requests under `/proxy/qbit/`. Use the dedicated credential settings and keep query strings, fragments and userinfo out of base URLs. qbop continues to ignore and mask legacy userinfo in `GLUETUN_ADDR`.
+
+HTTPS verifies the certificate chain and the hostname or IP address in the URL. Before upgrading, remove legacy `false` overrides of `GLUETUN_SSL_VERIFY`, `OPN_SSL_VERIFY` and `QBIT_SSL_VERIFY`, or set them to `true`. Check both ENV and saved Settings. HTTPS with an effective `false` fails configuration. An invalid or untrusted certificate fails the connection. Configure the final URL directly because qbop does not follow integration redirects or retry HTTPS requests over HTTP. Explicit `http://` URLs still work for internal deployments and carry credentials in plaintext.
+
+For a private CA, add the issuing CA to the trust store available to qbop and make sure the server supplies its intermediate certificates. The certificate needs a subject alternative name for the DNS name or IP address in the configured URL. With Compose, mount a read-only PEM bundle readable by UID `1234` and set `SSL_CERT_FILE` for Ruby/OpenSSL. Include the public CA roots you need in that bundle because it replaces the default CA file for the whole qbop process, including GitHub release checks and OIDC. Recreate qbop after changing its environment or mounted bundle. [Ruby OpenSSL trust store documentation](https://docs.ruby-lang.org/en/master/OpenSSL/X509/Store.html)
+
+```yaml
+services:
+  qbop:
+    environment:
+      SSL_CERT_FILE: /opt/qbop/trust/ca-bundle.pem
+    volumes:
+      - ./qbop-ca-bundle.pem:/opt/qbop/trust/ca-bundle.pem:ro
+```
+
+#### Confirm or move an integration
+
+qbop binds credentials to the scheme, host, port and base path. On upgrade, it preserves a legacy destination when the saved address matches the configured address. Gluetun keeps its existing prefix. Legacy OPNsense and qBittorrent clients sent requests from the origin root even when their configured address contained a prefix. qbop keeps using the root until you explicitly activate a new base path. A different ENV override or a destination with no established prior address requires confirmation before qbop sends credentials.
+
+1. Open **Settings**, expand the integration and choose **Confirm or move this integration**. Enter the new base URL or leave it blank to confirm the configured URL, including any prefix. Enter new credentials or explicitly authorize the configured ones. The API-key method takes precedence over username and password where supported.
+2. Choose **Test and activate**. qbop authenticates and reads the candidate API before saving. Failed validation and closing the form leave the saved configuration intact. If integration settings change during the test, reload Settings and try again.
+3. Restart qbop to resume background port synchronization for an integration whose running configuration changed. A WireGuard operation already in progress uses its original connection for both import and rollback. Reload WireGuard targets before submitting another import. API clients must send the `destination_revision` returned with their target list.
+
+For an ENV-managed destination, retain the previous Compose or environment file, set the candidate address and credentials together, and recreate qbop. In Settings, confirm the ENV destination and authorize its configured credentials. qbop blocks authentication to a changed destination until that test succeeds. If you cancel or the test fails, restore the previous environment and recreate qbop. This flow uses the original ENV precedence throughout and needs no intermediate startup with empty credentials.
+
+qbop retains one previous set of saved address and encrypted credential overrides. Use **Test and restore** to validate and reactivate them. Restore the old ENV values first if the previous configuration depended on them. If qbop never established the previous address, enter it explicitly before restoring its saved credentials. Each successful move replaces the previous backup, and **Discard previous settings** removes it. Credentials held only in ENV must be recovered from the environment source.
+
+Pending OPNsense applies are tied to the original destination and alias. If you restore that target, qbop retries its pending apply when the alias still matches the desired port. qbop preserves transition history when the target changes. After upgrading, check pending applies recorded by older versions on the original firewall because those records lack a destination assignment.
 
 ### ENV Variables
 
 A blank default means you must supply a value when the integration requires it. See [Integration setup](#integration-setup) and [Authentication](#authentication) for those requirements.
 
-Settings validates booleans, integer ranges, and nonblank credentials without control characters. Saved HTTP(S) URLs require a host and a valid port and reject userinfo, query strings, and fragments. Use root URLs for OPNsense and qBittorrent. `GLUETUN_ADDR` also accepts a path prefix.
+Settings validates booleans, integer ranges, and nonblank credentials without control characters. See [Integration URLs and HTTPS upgrades](#integration-urls-and-https-upgrades) for connection settings and credential binding.
 
 #### Core application settings
 
@@ -165,19 +196,19 @@ These settings apply only when `PORT_SOURCE=gluetun`.
 | `GLUETUN_API_KEY` | | Control API key sent as `X-API-Key`. Takes precedence over Basic credentials. |
 | `GLUETUN_USER` | | HTTP Basic username; requires `GLUETUN_PASS` when no API key is configured. |
 | `GLUETUN_PASS` | | HTTP Basic password; requires `GLUETUN_USER` when no API key is configured. If neither authentication method is configured, requests are unauthenticated. |
-| `GLUETUN_SSL_VERIFY` | `false` | [`true`/`false`] Verify certificates for the Gluetun client only. |
+| `GLUETUN_SSL_VERIFY` | `true` | HTTPS requires certificate and hostname verification. |
 
 #### OPNsense settings
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `OPN_SKIP` | `false` | [`true`/`false`] Skip OPNsense synchronization and WireGuard import. If `true`, its connection settings are not required. |
-| `OPN_INTERFACE_ADDR` | | Root HTTP(S) URL for the OPNsense API. A trailing `/` is accepted for saved values. |
+| `OPN_INTERFACE_ADDR` | | HTTP(S) base URL for the OPNsense API. Supports a reverse-proxy path prefix. |
 | `OPN_API_KEY` | | OPNsense API Key |
 | `OPN_API_SECRET` | | OPNsense API Secret |
 | `OPN_ALIAS_NAME` | | Preferred firewall alias used for the selected source's forwarded port. A populated value takes precedence over `OPN_PROTON_ALIAS_NAME`. For example, `vpn_forwarded_port`. |
 | `OPN_PROTON_ALIAS_NAME` | | Supported backwards-compatible fallback when `OPN_ALIAS_NAME` is unset, empty, or whitespace-only. Existing configurations continue working. |
-| `OPN_SSL_VERIFY` | `false` | [`true`/`false`] Verify the OPNsense TLS certificate. Set to `true` for HTTPS with a trusted certificate. |
+| `OPN_SSL_VERIFY` | `true` | HTTPS requires certificate and hostname verification. |
 
 The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/about` returns it as `opn_alias_name`. The existing `opn_proton_alias_name` API field continues showing the configured legacy value.
 
@@ -186,11 +217,11 @@ The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/ab
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `QBIT_SKIP` | `false` | [`true`/`false`] Skip qBittorrent synchronization. If `true`, its connection settings are not required. |
-| `QBIT_ADDR` | | Root HTTP(S) URL for the qBittorrent Web API. A trailing `/` is accepted for saved values. |
+| `QBIT_ADDR` | | HTTP(S) base URL for the qBittorrent Web API. Supports a reverse-proxy path prefix. |
 | `QBIT_API_KEY` | | qBittorrent API key. If set, this is used instead of `QBIT_USER` and `QBIT_PASS`. Requires qBittorrent 5.2.0 or newer. |
 | `QBIT_USER` | | qBittorrent username. Used when `QBIT_API_KEY` is not set. |
 | `QBIT_PASS` | | qBittorrent password. Used when `QBIT_API_KEY` is not set. |
-| `QBIT_SSL_VERIFY` | `false` | [`true`/`false`] Verify qBittorrent TLS certificates. Defaults to `false` for self-signed/private deployments. |
+| `QBIT_SSL_VERIFY` | `true` | HTTPS requires certificate and hostname verification. |
 
 #### Authentication and OIDC settings
 
@@ -243,7 +274,7 @@ qbop uses the [firewall API](https://docs.opnsense.org/development/api/core/fire
 2. Assign only the required **Privileges** from the table and save. For optional source restrictions, leave the user's privileges empty and grant them through a dedicated group under **System → Access → Groups**. Add `svc_qbop` to that group and limit [Source Networks](https://docs.opnsense.org/manual/users.html) to qbop's source network as seen by OPNsense.
 3. On the `svc_qbop` row in **Users**, click **Create and download API key for this user**. Store the [key and secret](https://docs.opnsense.org/manual/how-tos/user-local.html#creating-and-maintaining-api-keys) securely. OPNsense provides the secret only once.
 4. In qbop **Settings** or Compose, set `OPN_INTERFACE_ADDR` to the OPNsense HTTPS URL and `OPN_ALIAS_NAME` to the forwarded-port firewall alias. Enter the downloaded `key` and `secret` as `OPN_API_KEY` and `OPN_API_SECRET`.
-5. Set `OPN_SSL_VERIFY=true` to verify the HTTPS certificate. It must match the URL hostname. For a self-signed certificate or private CA, first add the certificate or issuing CA to the qbop container's trust store. The default (`false`) skips verification.
+5. Use a certificate that matches the URL hostname or IP address. For a private CA, configure trust before connecting. [Integration TLS configuration](#integration-urls-and-https-upgrades)
 6. Restart qbop with `docker compose restart qbop` so the background job loads the settings. If you changed Compose environment variables, use `docker compose up -d --force-recreate qbop` instead.
 
 #### Replacing an administrator's API key

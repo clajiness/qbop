@@ -446,9 +446,28 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
   it 'uses certificate verification and bounded timeouts for OIDC HTTP clients' do
     [SWD.http_client, OpenIDConnect.http_client, Rack::OAuth2.http_client].each do |client|
       expect(client.ssl.verify).to be(true)
+      expect(client.ssl.verify_hostname).to be(true)
       expect(client.options.open_timeout).to eq(Framework::OidcHttpConfiguration::OPEN_TIMEOUT)
       expect(client.options.timeout).to eq(Framework::OidcHttpConfiguration::REQUEST_TIMEOUT)
     end
+  end
+
+  it 'rejects a discovery redirect embedded in the JSON response' do
+    create_account
+    redirect_url = 'https://other-issuer.test/.well-known/openid-configuration'
+    stub_request(:get, "#{OIDC_SPEC_ISSUER}/.well-known/openid-configuration").to_return(
+      headers: { 'content-type' => 'application/json' },
+      body: JSON.generate(SWD_service_redirect: { location: redirect_url })
+    )
+    redirected = stub_request(:get, redirect_url).to_return(body: '{}')
+    csrf = csrf_token_for(@client.get('/login'), Framework::Authentication::OIDC_REQUEST_PATH)
+
+    response = @client.post(Framework::Authentication::OIDC_REQUEST_PATH, _csrf: csrf)
+
+    expect(response.status).to eq(302)
+    expect(URI(response['location']).path).to eq('/oidc/error')
+    expect(redirected).not_to have_been_requested
+    expect(a_request(:post, "#{OIDC_SPEC_ISSUER}/token")).not_to have_been_made
   end
 
   it 'fails closed for authorization denial and a malformed callback' do

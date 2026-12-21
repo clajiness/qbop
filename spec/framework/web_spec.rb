@@ -298,7 +298,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
                'GLUETUN_ADDR' => 'http://secret-user:secret-pass@gluetun:8000/control')
     response = web_request.get('/about')
 
-    expect(response.body).to include('PORT_SOURCE: proton', 'GLUETUN_API_KEY: ***', 'GLUETUN_SSL_VERIFY: false',
+    expect(response.body).to include('PORT_SOURCE: proton', 'GLUETUN_API_KEY: ***', 'GLUETUN_SSL_VERIFY: true',
                                      'GLUETUN_ADDR: http://***@gluetun:8000/control')
     expect(response.body).not_to include(ENV['GLUETUN_ADDR'], 'secret-key', 'secret-user', 'secret-pass')
   end
@@ -382,6 +382,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
   end
 
   it 'escapes WireGuard options as text and quoted attributes' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     value = 'A & B" hx-get="/example"><em>'
     targets = { instances: [{ uuid: value, name: value, interface: 'wg0' }], peers: [{ uuid: value, name: value }] }
     allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_return(targets)
@@ -461,7 +462,12 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(web_request.get('/about').body).to include('1d, 1h, 1m, 3s')
   end
 
+  def wireguard_revision
+    Service::Settings.new.integration_revision(:opnsense_interface_addr)
+  end
+
   it 'renders the tools page' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     targets = {
       instances: [{ uuid: '11111111-1111-4111-8111-111111111111', name: 'proton-instance', interface: 'wg0' }],
       peers: [{ uuid: '22222222-2222-4222-8222-222222222222', name: 'proton-peer' }]
@@ -514,7 +520,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(Service::ProtonWireguardRotation).not_to receive(:new)
 
     response = web_request.post(
-      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
+      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config,
+                                                      destination_revision: wireguard_revision)
     )
 
     expect(response.status).to eq(200)
@@ -523,6 +530,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
   end
 
   it 'keeps the tools page available when WireGuard target loading fails' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_raise(
       Service::Opnsense::WireguardImportError, 'downstream-private-details'
     )
@@ -540,6 +548,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
   end
 
   it 'updates the selected OPNsense WireGuard instance and peer synchronously' do # rubocop:disable Metrics/BlockLength
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     instance_uuid = '11111111-1111-4111-8111-111111111111'
     peer_uuid = '22222222-2222-4222-8222-222222222222'
     parsed = {
@@ -568,6 +577,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       {
         wireguardconfig: 'stale pasted config',
         wireguardfile: uploaded,
+        destination_revision: wireguard_revision,
         wireguardinstance: instance_uuid,
         wireguardpeer: peer_uuid,
         wireguardrenamepeer: 'true'
@@ -590,7 +600,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_return(instances: [], peers: [])
 
     response = web_request.post(
-      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
+      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config,
+                                                      destination_revision: wireguard_revision)
     )
 
     expect(response.status).to eq(200)
@@ -599,6 +610,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
   end
 
   it 'does not render a pasted private configuration after a successful rename' do # rubocop:disable Metrics/BlockLength
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     submitted_config = '[Interface] distinctive-success-private-config-value'
     instance_uuid = '11111111-1111-4111-8111-111111111111'
     peer_uuid = '22222222-2222-4222-8222-222222222222'
@@ -620,6 +632,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       '/wireguard-import',
       input: URI.encode_www_form(
         wireguardconfig: submitted_config,
+        destination_revision: wireguard_revision,
         wireguardinstance: instance_uuid,
         wireguardpeer: peer_uuid,
         wireguardrenamepeer: 'true'
@@ -642,7 +655,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     )
 
     response = web_request.post(
-      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
+      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config,
+                                                      destination_revision: wireguard_revision)
     )
 
     expect(response.status).to eq(200)
@@ -663,7 +677,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       .and_raise(Service::ProtonWireguardRotation::Busy.safe('another rotation is already in progress'))
 
     response = web_request.post(
-      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
+      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config,
+                                                      destination_revision: wireguard_revision)
     )
 
     expect(response.status).to eq(409)

@@ -4,6 +4,7 @@ require 'webmock/rspec'
 require 'stringio'
 
 require_relative '../support/database_helper'
+require_relative '../../service/helpers'
 require_relative '../../service/seed'
 require_relative '../../service/opnsense'
 require_relative '../../service/qbit'
@@ -164,7 +165,7 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
     [{ gluetun_user: 'user-secret', gluetun_pass: "pass-secret\r\nsuffix" }, 'GLUETUN_PASS'],
     [{ gluetun_user: "user-secret\nsuffix", gluetun_pass: nil }, 'must both be configured for Basic authentication'],
     [{ gluetun_user: nil, gluetun_pass: "pass-secret\0suffix" }, 'must both be configured for Basic authentication'],
-    [{ gluetun_addr: 'http://url-user:url-secret@gluetun:8000/bad path' }, 'URI::InvalidURIError'],
+    [{ gluetun_addr: 'http://url-user:url-secret@gluetun:8000/bad path' }, 'must be a valid HTTP(S) base URL'],
     [{ gluetun_addr: 'http://url-user:url-secret@gluetun:0/control' }, 'port must be in 1-65535'],
     [{ gluetun_addr: 'http://url-user:url-secret@gluetun:65536/control' }, 'port must be in 1-65535'],
     [{ gluetun_addr: 'http://url-user:url-secret@gluetun:8000?api_key=query-secret' }, 'query string or fragment'],

@@ -30,10 +30,13 @@ RSpec.describe 'OPNsense pending apply persistence' do
     allow(Service::Qbit).to receive(:new).and_return(instance_double(Service::Qbit))
   end
 
-  def new_job(source_name, port = 23_456, required_attempts: 1) # rubocop:disable Metrics/AbcSize
+  # rubocop:disable Metrics/AbcSize
+  def new_job(source_name, port = 23_456, required_attempts: 1, address: 'https://firewall.test',
+              alias_name: 'vpn_port')
     helpers = Service::Helpers.new
     config = helpers.env_variables.merge(port_source: source_name, opnsense_skip: 'false', qbit_skip: 'true',
-                                         required_attempts: required_attempts)
+                                         required_attempts: required_attempts, opnsense_interface_addr: address,
+                                         opnsense_alias_name: alias_name)
     allow(helpers).to receive_messages(env_variables: config, logger_instance: logger)
     allow(Service::Helpers).to receive(:new).and_return(helpers)
     source_class = source_name == 'proton' ? Service::Proton : Service::Gluetun
@@ -42,6 +45,7 @@ RSpec.describe 'OPNsense pending apply persistence' do
 
     Qbop.allocate.tap { |job| job.send(:initialize_dependencies) }
   end
+  # rubocop:enable Metrics/AbcSize
 
   def check(job)
     job.send(:synchronize_port, job.send(:handle_port_forwarding))
@@ -278,7 +282,7 @@ RSpec.describe 'OPNsense pending apply persistence' do
     expect(target.pending_apply_port).to be_nil
   end
 
-  it 'recovers a matching legacy error after switching sources without treating unrelated ports as pending' do
+  it 'keeps legacy errors in history without inferring an unscoped reconfigure' do
     check(new_job('proton'))
     target.clear_pending_apply # State available before migration 009.
     expect(target.change?).to eq(true)
@@ -286,10 +290,10 @@ RSpec.describe 'OPNsense pending apply persistence' do
 
     check(new_job('gluetun'))
 
-    expect(PortTransition.all.map { |history| history.sync_status('opnsense') }).to eq(%w[synced synced])
+    expect(PortTransition.all.map { |history| history.sync_status('opnsense') }).to eq(%w[error synced])
     expect(target.pending_apply_port).to be_nil
     expect(opnsense).to have_received(:set_alias_value).once
-    expect(opnsense).to have_received(:apply_changes).twice
+    expect(opnsense).to have_received(:apply_changes).once
   end
 
   it 'does not infer a retry from unrelated or already completed source history' do
@@ -305,6 +309,47 @@ RSpec.describe 'OPNsense pending apply persistence' do
     @alias_port = 23_456
     check(new_job('gluetun'))
     expect(opnsense).to have_received(:apply_changes).once
+  end
+
+  [{ address: 'https://replacement.test' }, { alias_name: 'replacement_port' }].each do |replacement|
+    it "keeps failed transition history when #{replacement.keys.first} changes" do
+      check(new_job('proton'))
+      original = PortTransition.latest_for_port(23_456, 'proton')
+      expect(target.pending_apply_port).to eq(23_456)
+      expect(original.sync_status('opnsense')).to eq('error')
+      @apply_statuses = [200]
+
+      check(new_job('proton', **replacement))
+
+      expect(opnsense).to have_received(:apply_changes).once
+      expect(target.pending_apply_port).to be_nil
+      expect(original.refresh.sync_status('opnsense')).to eq('error')
+    end
+  end
+
+  it 'retries the original firewall apply after switching to another firewall and back' do
+    check(new_job('proton'))
+    original = PortTransition.latest_for_port(23_456, 'proton')
+    expect(original.sync_status('opnsense')).to eq('error')
+    expect(target.pending_apply_transition_ids).to eq([original.id])
+
+    replacement = instance_double(Service::Opnsense, get_alias_uuid: 'alias-uuid', get_alias_value: 23_456)
+    allow(Service::Opnsense).to receive(:new).and_return(replacement)
+    check(new_job('proton', address: 'https://replacement.test'))
+    expect(target.pending_apply_port).to be_nil
+    expect(original.refresh.sync_status('opnsense')).to eq('error')
+
+    allow(Service::Opnsense).to receive(:new).and_return(opnsense)
+    restored = new_job('proton')
+    check(restored)
+    expect(original.refresh.sync_status('opnsense')).to eq('error')
+    expect(target.pending_apply_transition_ids).to eq([original.id])
+
+    check(restored)
+    expect(original.refresh.sync_status('opnsense')).to eq('synced')
+    expect(target.pending_apply_port).to be_nil
+    expect(opnsense).to have_received(:set_alias_value).once
+    expect(opnsense).to have_received(:apply_changes).exactly(3).times
   end
 
   it 'does not create pending apply work after a rejected alias write' do

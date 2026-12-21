@@ -44,7 +44,7 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
 
   def self.create_active_sessions
     Sequel.extension :migration
-    Sequel::Migrator.run(DB, File.expand_path('../../db/migrate', __dir__), current: 10, target: 11)
+    Sequel::Migrator.run(DB, File.expand_path('../../db/migrate', __dir__), current: 10)
     DB.drop_table(:schema_info)
   end
   private_class_method :create_active_sessions

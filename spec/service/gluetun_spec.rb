@@ -5,7 +5,7 @@ require 'webmock/rspec'
 require_relative '../../service/gluetun'
 
 RSpec.describe Service::Gluetun do # rubocop:disable Metrics/BlockLength
-  let(:config) { { gluetun_addr: 'http://gluetun:8000', gluetun_ssl_verify: false } }
+  let(:config) { { gluetun_addr: 'http://gluetun:8000' } }
   let(:source) { described_class.new(config) }
   let(:endpoint) { 'http://gluetun:8000/v1/portforward' }
 
@@ -47,7 +47,7 @@ RSpec.describe Service::Gluetun do # rubocop:disable Metrics/BlockLength
       config[:gluetun_addr] = address
 
       expect { source }.to raise_error(
-        described_class::PortError, 'Gluetun configuration failed (URI::InvalidURIError)'
+        described_class::PortError, 'GLUETUN_ADDR must be a valid HTTP(S) base URL'
       ) do |error|
         expect(error.cause).to be_nil
         expect(error.full_message).not_to include(address, 'url-user', 'url-secret')
@@ -110,7 +110,8 @@ RSpec.describe Service::Gluetun do # rubocop:disable Metrics/BlockLength
   end
 
   it 'never promotes an untrusted URL parser message to a safe diagnostic' do
-    allow(Service::GluetunUrl).to receive(:parse).and_raise(Service::GluetunUrl::InvalidBaseUrl, 'private-marker')
+    allow(Service::IntegrationUrl).to receive(:parse).and_raise(Service::IntegrationUrl::InvalidBaseUrl,
+                                                                'private-marker')
     expect { source }.to raise_error(described_class::PortError) do |error|
       expect(error.full_message).not_to include('private-marker')
       expect(error.cause).to be_nil
@@ -170,7 +171,7 @@ RSpec.describe Service::Gluetun do # rubocop:disable Metrics/BlockLength
     source
 
     expect(Faraday).to have_received(:new).with(
-      url: 'http://gluetun:8000/control', ssl: { verify: false }, request: { open_timeout: 5, timeout: 10 }
+      url: 'http://gluetun:8000/control', ssl: { verify: true, verify_hostname: true }, request: { open_timeout: 5, timeout: 10 }
     )
   end
 
@@ -305,17 +306,15 @@ RSpec.describe Service::Gluetun do # rubocop:disable Metrics/BlockLength
     end
   end
 
-  [true, false].each do |verify|
-    it "configures TLS verification as #{verify} only on its own client" do
-      config.merge!(gluetun_addr: 'https://gluetun:8000', gluetun_ssl_verify: verify)
-      allow(Faraday).to receive(:new).and_call_original
+  it 'configures certificate and hostname verification by default for HTTPS' do
+    config[:gluetun_addr] = 'https://gluetun:8000'
+    allow(Faraday).to receive(:new).and_call_original
 
-      source
+    source
 
-      expect(Faraday).to have_received(:new).with(
-        url: 'https://gluetun:8000', ssl: { verify: verify }, request: { open_timeout: 5, timeout: 10 }
-      )
-    end
+    expect(Faraday).to have_received(:new).with(
+      url: 'https://gluetun:8000', ssl: { verify: true, verify_hostname: true }, request: { open_timeout: 5, timeout: 10 }
+    )
   end
 
   [0, nil, '12345', 12.5, -1, 65_536, true, [12_345]].each do |port|

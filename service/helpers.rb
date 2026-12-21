@@ -27,13 +27,17 @@ module Service
     end
 
     # WireGuard tools use only the OPNsense connection, independent of synchronization settings.
-    def wireguard_config
-      {
-        opnsense_interface_addr: settings.value(:opnsense_interface_addr),
-        opnsense_ssl_verify: settings.value(:opnsense_ssl_verify),
-        opnsense_api_key: settings.value(:opnsense_api_key),
-        opnsense_api_secret: settings.value(:opnsense_api_secret)
-      }
+    def wireguard_config(expected_revision: nil)
+      wireguard_connection(expected_revision:).first
+    end
+
+    def wireguard_connection(expected_revision: nil)
+      config, revision = settings.integration_connection(:opnsense_interface_addr, expected_revision:)
+      [config.slice(:opnsense_interface_addr, :opnsense_ssl_verify, :opnsense_api_key, :opnsense_api_secret), revision]
+    end
+
+    def bind_integration!(address, config)
+      settings.bind_integration!(address, config)
     end
 
     def format_ui_mode(ui_mode)

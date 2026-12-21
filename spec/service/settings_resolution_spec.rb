@@ -18,14 +18,14 @@ RSpec.describe 'Additional settings resolution' do # rubocop:disable Metrics/Blo
     log_reverse: ['LOG_REVERSE', 'false', 'true', 'true', true],
     log_to_stdout: ['LOG_TO_STDOUT', 'false', 'true', 'true', true],
     gluetun_addr: ['GLUETUN_ADDR', 'http://gluetun:8000', 'https://gluetun/control', 'https://gluetun/control', false],
-    gluetun_ssl_verify: ['GLUETUN_SSL_VERIFY', false, 'true', true, false],
+    gluetun_ssl_verify: ['GLUETUN_SSL_VERIFY', true, 'true', true, false],
     opnsense_skip: ['OPN_SKIP', 'false', 'true', 'true', true],
     opnsense_interface_addr: ['OPN_INTERFACE_ADDR', nil, 'https://firewall/', 'https://firewall/', true],
     opnsense_alias_name: ['OPN_ALIAS_NAME', nil, 'stored_alias', 'stored_alias', false],
-    opnsense_ssl_verify: ['OPN_SSL_VERIFY', false, 'true', true, false],
+    opnsense_ssl_verify: ['OPN_SSL_VERIFY', true, 'true', true, false],
     qbit_skip: ['QBIT_SKIP', 'false', 'true', 'true', true],
     qbit_addr: ['QBIT_ADDR', nil, 'http://qbit:8080/', 'http://qbit:8080/', true],
-    qbit_ssl_verify: ['QBIT_SSL_VERIFY', false, 'true', true, false]
+    qbit_ssl_verify: ['QBIT_SSL_VERIFY', true, 'true', true, false]
   }.each do |key, (environment_name, default, input, resolved, preserve_blank)|
     it "resolves #{key} defaults without creating rows and preserves legacy blank behavior" do
       expect(settings.resolve(key).to_h).to eq(

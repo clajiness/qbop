@@ -754,6 +754,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
   end
 
   it 'protects the OPNsense WireGuard import with browser CSRF validation' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     create_account
     client = ApplicationSessionClient.new(app)
     login(client)

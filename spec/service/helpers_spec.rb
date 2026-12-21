@@ -58,8 +58,8 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
 
       expect(described_class.new.env_variables).to include(
         ui_mode: '', log_lines: '', log_reverse: '', log_to_stdout: '', gluetun_addr: 'http://gluetun:8000',
-        gluetun_ssl_verify: false, opnsense_skip: '', opnsense_interface_addr: '', opnsense_alias_name: nil,
-        opnsense_ssl_verify: false, qbit_skip: '', qbit_addr: '', qbit_ssl_verify: false
+        gluetun_ssl_verify: true, opnsense_skip: '', opnsense_interface_addr: '', opnsense_alias_name: nil,
+        opnsense_ssl_verify: true, qbit_skip: '', qbit_addr: '', qbit_ssl_verify: true
       )
       expect(Setting.count).to eq(0)
     end
@@ -69,10 +69,10 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
         ui_mode: 'dark', script_version: 'development', commit_sha: 'unknown', loop_freq: 45,
         required_attempts: 3, port_source: 'proton', proton_gateway: '10.2.0.1',
         gluetun_addr: 'http://gluetun:8000', gluetun_api_key: nil, gluetun_user: nil, gluetun_pass: nil,
-        gluetun_ssl_verify: false, opnsense_skip: 'false', opnsense_interface_addr: nil,
+        gluetun_ssl_verify: true, opnsense_skip: 'false', opnsense_interface_addr: nil,
         opnsense_api_key: nil, opnsense_api_secret: nil, opnsense_alias_name: nil,
-        opnsense_ssl_verify: false, qbit_skip: 'false', qbit_addr: nil, qbit_api_key: nil,
-        qbit_user: nil, qbit_pass: nil, qbit_ssl_verify: false, log_lines: 50, log_reverse: 'false',
+        opnsense_ssl_verify: true, qbit_skip: 'false', qbit_addr: nil, qbit_api_key: nil,
+        qbit_user: nil, qbit_pass: nil, qbit_ssl_verify: true, log_lines: 50, log_reverse: 'false',
         log_to_stdout: 'false', web_auth_enabled: 'true'
       )
       expect(Setting.count).to eq(0)
@@ -113,7 +113,7 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
     it 'defaults to Proton and loads Gluetun defaults without requiring new settings' do
       expect(described_class.new.env_variables).to include(
         port_source: 'proton', gluetun_addr: 'http://gluetun:8000', gluetun_api_key: nil,
-        gluetun_user: nil, gluetun_pass: nil, gluetun_ssl_verify: false
+        gluetun_user: nil, gluetun_pass: nil, gluetun_ssl_verify: true
       )
     end
 
@@ -238,8 +238,8 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
       end
     end
     context 'when opnsense_ssl_verify is not set' do
-      it 'returns false' do
-        expect(Service::Helpers.new.env_variables[:opnsense_ssl_verify]).to eq(false)
+      it 'returns true' do
+        expect(Service::Helpers.new.env_variables[:opnsense_ssl_verify]).to eq(true)
       end
     end
     context 'when qbit_skip is not set' do
@@ -273,8 +273,8 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
       end
     end
     context 'when qbit_ssl_verify is not set' do
-      it 'returns false' do
-        expect(Service::Helpers.new.env_variables[:qbit_ssl_verify]).to eq(false)
+      it 'returns true' do
+        expect(Service::Helpers.new.env_variables[:qbit_ssl_verify]).to eq(true)
       end
     end
     context 'when log_lines is not set' do

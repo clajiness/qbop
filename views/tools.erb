@@ -23,6 +23,7 @@
     <% if request.env['rodauth'] %>
     <%= request.env.fetch('rodauth').csrf_tag('/wireguard-import') %>
     <% end %>
+    <input type="hidden" name="destination_revision" value="<%= h(@wireguard_revision) %>" />
     <div class="form-group">
       <label for="wireguardinstance">opnsense instance</label>
       <select id="wireguardinstance" name="wireguardinstance" required>

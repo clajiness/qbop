@@ -19,23 +19,23 @@ module Service
         gluetun_api_key: 'Control API key that takes precedence over Basic authentication',
         gluetun_user: 'Basic authentication username, used when no API key is configured',
         gluetun_pass: 'Basic authentication password. Configure both username and password.',
-        gluetun_ssl_verify: 'Verify the Gluetun control API TLS certificate.'
+        gluetun_ssl_verify: 'HTTPS requires certificate and hostname verification.'
       },
       'OPNsense' => {
         opnsense_skip: 'Skip OPNsense port synchronization and WireGuard import.',
-        opnsense_interface_addr: 'Root HTTP(S) URL for the OPNsense API, without a path prefix',
+        opnsense_interface_addr: 'Base URL for the OPNsense API. Reverse-proxy path prefixes are supported.',
         opnsense_api_key: 'OPNsense API key',
         opnsense_api_secret: 'OPNsense API secret',
         opnsense_alias_name: 'OPNsense firewall alias synchronized with the forwarded port',
-        opnsense_ssl_verify: 'Verify the OPNsense API TLS certificate.'
+        opnsense_ssl_verify: 'HTTPS requires certificate and hostname verification.'
       },
       'qBittorrent' => {
         qbit_skip: 'Skip qBittorrent port synchronization.',
-        qbit_addr: 'Root HTTP(S) URL for the qBittorrent Web API, without a path prefix',
+        qbit_addr: 'Base URL for the qBittorrent Web API. Reverse-proxy path prefixes are supported.',
         qbit_api_key: 'Bearer API key that takes precedence over username/password login',
         qbit_user: 'Login username, used when no API key is configured',
         qbit_pass: 'Login password, used when no API key is configured',
-        qbit_ssl_verify: 'Verify the qBittorrent Web API TLS certificate.'
+        qbit_ssl_verify: 'HTTPS requires certificate and hostname verification.'
       },
       'Logging' => {
         log_lines: 'Default number of lines shown in the log viewer',

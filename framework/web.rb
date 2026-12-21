@@ -1,6 +1,7 @@
 require_relative '../service/port_source'
 require_relative 'authentication_config'
 require_relative 'event_stream'
+require_relative '../service/integration_migration'
 require_relative '../service/opnsense'
 require_relative '../service/proton_wireguard'
 require_relative '../service/proton_wireguard_rotation'
@@ -75,7 +76,11 @@ module Framework
       @settings_notice = request.session.delete(:settings_notice)
       @settings_error = request.session.delete(:settings_error)
       request.env['qbop.record_activity'] = false if @settings_error
-      @settings_sections = settings_presentation.sections
+      Setting.db.transaction do
+        @settings_sections = settings_presentation.sections
+        @integration_revisions = settings_service.integration_revisions
+        @previous_integrations = settings_service.previous_integrations
+      end
 
       erb :settings
     end
@@ -88,14 +93,17 @@ module Framework
       end
 
       if entry.redacted_url? && params['value'].to_s.strip.empty?
+        settings_service.check_integration_revision!(entry.key, settings_revision(entry))
         request.session[:settings_notice] = "#{entry.label} unchanged."
       else
-        changed = settings_effective_value_changed?(entry) { settings_service.set(entry.key, params['value']) }
+        changed = settings_effective_value_changed?(entry) do
+          settings_service.set(entry.key, params['value'], revision: settings_revision(entry))
+        end
         request.session[:settings_notice] = settings_success_message(entry, 'saved', changed: changed)
       end
       activity_succeeded!
       redirect '/settings', 303
-    rescue Service::Settings::ValidationError => e
+    rescue Service::Settings::ValidationError, Service::IntegrationDestinations::StaleRevision => e
       request.session[:settings_error] = e.message
       redirect '/settings', 303
     rescue Service::Settings::ConfigurationError
@@ -107,9 +115,32 @@ module Framework
       entry = settings_entry
       halt 404, 'No qbop override is stored for this setting.' unless entry.database_value_present?
 
-      changed = settings_effective_value_changed?(entry) { settings_service.delete(entry.key) }
+      changed = settings_effective_value_changed?(entry) do
+        settings_service.delete(entry.key, revision: settings_revision(entry))
+      end
       request.session[:settings_notice] = settings_success_message(entry, 'cleared', changed: changed)
       activity_succeeded!
+      redirect '/settings', 303
+    rescue Service::Settings::ValidationError => e
+      request.session[:settings_error] = e.message
+      redirect '/settings', 303
+    end
+
+    post '/settings/integrations/:address' do
+      address = integration_address_key
+      revision = params['destination_revision'].to_s
+      unless params['confirm_destination'] == 'yes'
+        raise Service::Settings::ValidationError, 'Confirm the integration destination to continue.'
+      end
+
+      request.session[:settings_notice] = change_integration(address, revision)
+      activity_succeeded!
+      redirect '/settings', 303
+    rescue Service::Settings::ValidationError, Service::IntegrationError => e
+      request.session[:settings_error] = e.message
+      redirect '/settings', 303
+    rescue Sequel::DatabaseError, Service::Settings::ConfigurationError
+      request.session[:settings_error] = 'Integration settings could not be changed. Check the qbop configuration.'
       redirect '/settings', 303
     end
 
@@ -178,11 +209,10 @@ module Framework
         begin
           @wireguard_instance_uuid = params['wireguardinstance'].to_s.strip
           @wireguard_peer_uuid = params['wireguardpeer'].to_s.strip
+          config = Service::Helpers.new.wireguard_config(expected_revision: params['destination_revision'].to_s)
           config_text = wireguard_config_input(params['wireguardconfig']&.to_s)
           wireguard = Service::ProtonWireguard.new.import(config_text)
-          result = Service::ProtonWireguardRotation.new(
-            Service::Helpers.new.wireguard_config
-          ).rotate(
+          result = Service::ProtonWireguardRotation.new(config).rotate(
             wireguard,
             instance_uuid: @wireguard_instance_uuid,
             peer_uuid: @wireguard_peer_uuid,
@@ -190,13 +220,18 @@ module Framework
           )
           @wireguard_result = "updated instance #{result[:instance_name]} and peer #{result[:peer_name]}"
           activity_succeeded!
+        rescue Service::IntegrationDestinations::StaleRevision => e
+          stale_destination = true
+          status 409
+          initialize_unloaded_wireguard_targets
+          @wireguard_error = Service::IntegrationError.describe(e)
         rescue Service::ProtonWireguardRotation::Busy => e
           status 409
           @wireguard_error = Service::IntegrationError.describe(e)
         rescue Service::IntegrationError => e
           @wireguard_error = Service::IntegrationError.describe(e)
         ensure
-          load_wireguard_targets
+          load_wireguard_targets unless stale_destination
         end
       end
 
@@ -318,6 +353,28 @@ module Framework
       settings_presentation.find(params['key']) || halt(404, 'Setting not found.')
     end
 
+    def settings_revision(entry)
+      params['destination_revision'].to_s if Service::IntegrationDestinations.address_key(entry.key)
+    end
+
+    def integration_address_key
+      Service::IntegrationDestinations::CREDENTIALS.keys.find { |key| key.to_s == params['address'] } ||
+        halt(404, 'Integration not found.')
+    end
+
+    def change_integration(address, revision)
+      if params['action'] == 'discard'
+        settings_service.discard_previous_integration!(address, revision:)
+        return 'Previous integration settings discarded.'
+      end
+      Service::IntegrationMigration.new(settings_service).migrate(
+        address,
+        revision:, url: params['address_value'], credentials: params,
+        reuse: params['reuse_credentials'] == 'yes', restore: params['action'] == 'restore'
+      )
+      'Integration destination confirmed. Restart qbop to apply it to synchronization.'
+    end
+
     def settings_effective_value_changed?(entry)
       previous = settings_effective_value(entry)
       yield
@@ -431,7 +488,8 @@ module Framework
         return
       end
 
-      @wireguard_targets = Service::Opnsense.new(Service::Helpers.new.wireguard_config).wireguard_targets
+      config, @wireguard_revision = Service::Helpers.new.wireguard_connection
+      @wireguard_targets = Service::Opnsense.new(config).wireguard_targets
     rescue Service::IntegrationError => e
       @wireguard_targets_error = Service::IntegrationError.describe(e)
     end

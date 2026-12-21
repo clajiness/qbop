@@ -154,7 +154,8 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     expect(value).to eq('')
 
     path = '/settings/gluetun_addr'
-    expect_settings_redirect(@client.post(path, value: value, _csrf: token(page, path)))
+    expect_settings_redirect(@client.post(path, value: value, _csrf: token(page, path),
+                                                destination_revision: form_revision(page, path)))
     expect(@client.get('/settings').body).to include('GLUETUN_ADDR unchanged.')
     expect(Setting[name: 'gluetun_addr'].value).to eq(original)
     expect(Service::Helpers.new.env_variables[:gluetun_addr]).to eq(original)
@@ -203,8 +204,9 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
   end
 
   it 'reports WireGuard target failures without forwarding downstream messages to browser or API' do
-    ENV.update('OPN_INTERFACE_ADDR' => 'https://firewall.test', 'OPN_API_KEY' => 'private-key',
-               'OPN_API_SECRET' => 'private-secret')
+    settings.set(:opnsense_interface_addr, 'https://firewall.test')
+    settings.set(:opnsense_api_key, 'private-key')
+    settings.set(:opnsense_api_secret, 'private-secret')
     url = 'https://firewall.test/api/wireguard/server/search_server?rowCount=-1'
     stub_request(:get, url).to_return(status: 401, body: 'private-response').times(2)
                            .then.to_return(body: 'private-malformed').times(2)
@@ -231,16 +233,272 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     CGI.unescapeHTML(form[/name="_csrf" value="([^"]+)"/, 1])
   end
 
+  def form_revision(response, path)
+    form = response.body[%r{<form action="#{Regexp.escape(path)}" method="post".*?</form>}m]
+    form[/name="destination_revision" value="([^"]+)"/, 1]
+  end
+
   def save(key, value)
     page = @client.get('/settings')
     path = "/settings/#{key}"
-    @client.post(path, value: value, _csrf: token(page, path))
+    @client.post(path, value: value, _csrf: token(page, path), destination_revision: form_revision(page, path))
   end
 
   def clear(key)
     page = @client.get('/settings')
     path = "/settings/#{key}/delete"
-    @client.post(path, _csrf: token(page, path))
+    @client.post(path, _csrf: token(page, path), destination_revision: form_revision(page, path))
+  end
+
+  it 'rejects a credential form that was opened before a destination change' do
+    settings.set(:qbit_addr, 'https://old-qbit.test')
+    old_page = @client.get('/settings')
+    path = '/settings/qbit_api_key'
+    settings.set(:qbit_addr, 'https://new-qbit.test')
+
+    response = @client.post(path, value: 'synthetic-old-destination-key', _csrf: token(old_page, path),
+                                  destination_revision: form_revision(old_page, path))
+
+    expect_settings_redirect(response)
+    expect(@client.get('/settings').body).to include('Integration settings changed')
+    expect(Setting[name: 'qbit_api_key']).to be_nil
+  end
+
+  it 'rejects a stale importer form before parsing its private configuration or calling the new firewall' do
+    settings.set(:opnsense_interface_addr, 'https://old-firewall.test')
+    allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_return(instances: [], peers: [])
+    page = @client.get('/tools')
+    path = '/wireguard-import'
+    settings.set(:opnsense_interface_addr, 'https://new-firewall.test')
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    response = @client.post(path, wireguardconfig: 'synthetic-private-profile', _csrf: token(page, path),
+                                  destination_revision: form_revision(page, path))
+
+    expect(response.status).to eq(409)
+    expect(response.body).to include('Integration settings changed')
+    expect(response.body).not_to include('synthetic-private-profile')
+  end
+
+  it 'does not probe or persist a cancelled destination confirmation' do
+    page = @client.get('/settings')
+    path = '/settings/integrations/qbit_addr'
+    expect(Service::Qbit).not_to receive(:new)
+
+    response = @client.post(path, address_value: 'https://new-qbit.test', qbit_api_key: 'synthetic-key',
+                                  _csrf: token(page, path), destination_revision: form_revision(page, path))
+
+    expect_settings_redirect(response)
+    expect(@client.get('/settings').body).to include('Confirm the integration destination')
+    expect(Setting.count).to eq(0)
+  end
+
+  it 'activates a validated destination without clearing saved credentials first' do
+    settings.set(:qbit_addr, 'https://old-qbit.test')
+    settings.set(:qbit_api_key, 'synthetic-original-key')
+    page = @client.get('/settings')
+    path = '/settings/integrations/qbit_addr'
+    probe = stub_request(:get, 'https://new-qbit.test/torrent/api/v2/app/preferences')
+            .with(headers: { 'Authorization' => 'Bearer synthetic-replacement-key' })
+            .to_return(body: '{"listen_port":51820}')
+
+    response = @client.post(path, address_value: 'https://new-qbit.test/torrent', confirm_destination: 'yes',
+                                  qbit_api_key: 'synthetic-replacement-key', _csrf: token(page, path),
+                                  destination_revision: form_revision(page, path), action: 'migrate')
+
+    expect_settings_redirect(response)
+    expect(probe).to have_been_requested.once
+    expect(settings.previous_integrations).to eq([:qbit_addr])
+    page = @client.get('/settings')
+    expect(page.body).to include('Integration destination confirmed')
+    expect(page.body).not_to include('synthetic-replacement-key', 'synthetic-original-key', 'enc:v1:')
+  end
+
+  context 'with a running synchronization job' do # rubocop:disable Metrics/BlockLength
+    let(:migration_path) { '/settings/integrations/qbit_addr' }
+    let(:old_qbit_url) { 'https://old-qbit.test' }
+    let(:old_qbit_api) { "#{old_qbit_url}/api/v2" }
+    let(:new_qbit_api) { 'https://new-qbit.test/api/v2' }
+    let(:old_qbit_auth) { { 'Authorization' => 'Bearer old-fixture-key' } }
+    let(:source_request) do
+      stub_request(:get, 'http://gluetun:8000/v1/portforward').to_return(body: '{"port":51820}')
+    end
+
+    before do
+      settings.set(:port_source, 'gluetun')
+      settings.set(:required_attempts, 1)
+      settings.set(:qbit_addr, old_qbit_url)
+      settings.set(:qbit_api_key, 'old-fixture-key')
+      firewall = instance_double(Service::Opnsense, get_alias_uuid: 'alias-uuid', get_alias_value: 51_820)
+      allow(Service::Opnsense).to receive(:new).and_return(firewall)
+      @firewall = firewall
+      @old_read = stub_request(:get, "#{old_qbit_api}/app/preferences")
+                  .with(headers: old_qbit_auth).to_return(body: '{"listen_port":12345}')
+      @old_write = stub_request(:post, "#{old_qbit_api}/app/setPreferences")
+                   .with(headers: old_qbit_auth).to_return(status: 200)
+      source_request
+      @job = start_synchronization
+      @job.send(:run_loop_iteration)
+    end
+
+    def submit_qbit_migration(confirm: 'yes', address: 'https://new-qbit.test', key: 'new-fixture-key')
+      page = @client.get('/settings')
+      @client.post(migration_path, address_value: address, confirm_destination: confirm,
+                                   qbit_api_key: key, _csrf: token(page, migration_path),
+                                   destination_revision: form_revision(page, migration_path), action: 'migrate')
+    end
+
+    it 'suspends only the migrated integration until restart' do
+      candidate = stub_request(:get, "#{new_qbit_api}/app/preferences").to_return(body: '{"listen_port":12345}')
+      candidate_write = stub_request(:post, "#{new_qbit_api}/app/setPreferences").to_return(status: 200)
+      expect_settings_redirect(submit_qbit_migration(key: 'old-fixture-key'))
+
+      @job.send(:run_loop_iteration)
+
+      expect(@old_read).to have_been_requested.once
+      expect(@old_write).to have_been_requested.once
+      expect(source_request).to have_been_requested.twice
+      expect(@firewall).to have_received(:get_alias_uuid).twice
+      expect(candidate).to have_been_requested.once
+      expect(candidate_write).not_to have_been_requested
+
+      start_synchronization.send(:run_loop_iteration)
+      expect(candidate).to have_been_requested.twice
+      expect(candidate_write).to have_been_requested.once
+    end
+
+    it 'continues synchronization after failed and cancelled migrations' do
+      candidate = stub_request(:get, "#{new_qbit_api}/app/preferences").to_return(status: 401)
+      expect_settings_redirect(submit_qbit_migration)
+      expect(@client.get('/settings').body).to include('Integration migration failed')
+      @job.send(:run_loop_iteration)
+      expect(@old_write).to have_been_requested.twice
+
+      expect_settings_redirect(submit_qbit_migration(confirm: ''))
+      expect(@client.get('/settings').body).to include('Confirm the integration destination')
+      @job.send(:run_loop_iteration)
+      expect(@old_read).to have_been_requested.times(3)
+      expect(@old_write).to have_been_requested.times(3)
+      expect(candidate).to have_been_requested.once
+    end
+
+    {
+      'the same URL' => %w[https://old-qbit.test https://old-qbit.test],
+      'a trailing slash' => %w[https://old-qbit.test/torrent https://old-qbit.test/torrent/],
+      'different hostname case' => %w[https://old-qbit.test https://OLD-QBIT.test],
+      'an explicit default port' => %w[https://old-qbit.test https://old-qbit.test:443],
+      'an expanded IPv6 address' => %w[https://[2001:db8::1] https://[2001:db8:0:0:0:0:0:1]]
+    }.each do |description, (running_url, candidate_url)|
+      context "when confirming #{description}" do
+        let(:old_qbit_url) { running_url }
+
+        it 'continues synchronization at the same destination' do
+          stub_request(:get, "#{candidate_url.delete_suffix('/')}/api/v2/app/preferences")
+            .with(headers: old_qbit_auth).to_return(body: '{"listen_port":12345}')
+          expect_settings_redirect(submit_qbit_migration(address: candidate_url, key: 'old-fixture-key'))
+          expect(@client.get('/settings').body).to include('Integration destination confirmed')
+
+          @job.send(:run_loop_iteration)
+
+          expect(@old_write).to have_been_requested.twice
+        end
+      end
+    end
+
+    it 'suspends qBittorrent after activating new credentials at the same destination' do
+      new_auth = { 'Authorization' => 'Bearer new-fixture-key' }
+      candidate = stub_request(:get, "#{old_qbit_api}/app/preferences")
+                  .with(headers: new_auth).to_return(body: '{"listen_port":12345}')
+      candidate_write = stub_request(:post, "#{old_qbit_api}/app/setPreferences")
+                        .with(headers: new_auth).to_return(status: 200)
+      expect_settings_redirect(submit_qbit_migration(address: old_qbit_url))
+      expect(@client.get('/settings').body).to include('Integration destination confirmed')
+
+      @job.send(:run_loop_iteration)
+      expect(@old_read).to have_been_requested.once
+      expect(@old_write).to have_been_requested.once
+      expect(candidate).to have_been_requested.once
+      expect(candidate_write).not_to have_been_requested
+      expect(@firewall).to have_received(:get_alias_uuid).twice
+
+      start_synchronization.send(:run_loop_iteration)
+      expect(candidate).to have_been_requested.twice
+      expect(candidate_write).to have_been_requested.once
+    end
+
+    it 'suspends qBittorrent after activation with a changed skip setting' do
+      settings.set(:qbit_skip, true)
+      expect_settings_redirect(submit_qbit_migration(address: old_qbit_url, key: 'old-fixture-key'))
+      expect(@client.get('/settings').body).to include('Integration destination confirmed')
+
+      @job.send(:run_loop_iteration)
+      expect(@old_read).to have_been_requested.twice
+      expect(@old_write).to have_been_requested.once
+      expect(@firewall).to have_received(:get_alias_uuid).twice
+
+      start_synchronization.send(:run_loop_iteration)
+      expect(@old_read).to have_been_requested.twice
+      expect(@firewall).to have_received(:get_alias_uuid).exactly(3).times
+    end
+
+    it 'stops using the old port source and its port after migrating a running Gluetun integration' do
+      candidate = stub_request(:get, 'https://new-gluetun.test/v1/portforward').to_return(body: '{"port":23456}')
+      page = @client.get('/settings')
+      path = '/settings/integrations/gluetun_addr'
+      response = @client.post(path, address_value: 'https://new-gluetun.test', confirm_destination: 'yes',
+                                    _csrf: token(page, path), destination_revision: form_revision(page, path),
+                                    action: 'migrate')
+      expect_settings_redirect(response)
+
+      @job.send(:run_loop_iteration)
+      expect(source_request).to have_been_requested.once
+      expect(@old_write).to have_been_requested.once
+      expect(@firewall).to have_received(:get_alias_uuid).once
+      expect(candidate).to have_been_requested.once
+
+      allow(@firewall).to receive(:get_alias_value).and_return(23_456)
+      start_synchronization.send(:run_loop_iteration)
+      expect(candidate).to have_been_requested.twice
+      expect(Source[name: 'gluetun'].get_current_port).to eq(23_456)
+    end
+  end
+
+  context 'with an unconfirmed ENV Gluetun destination' do # rubocop:disable Metrics/BlockLength
+    around do |example|
+      ENV.update('PORT_SOURCE' => 'gluetun', 'GLUETUN_ADDR' => 'https://gluetun.test/control',
+                 'GLUETUN_API_KEY' => 'gluetun-fixture-key', 'OPN_SKIP' => 'true', 'QBIT_SKIP' => 'true')
+      example.run
+    end
+
+    it 'keeps the job and Settings available for recovery' do # rubocop:disable Metrics/BlockLength
+      probe = stub_request(:get, 'https://gluetun.test/control/v1/portforward')
+              .with(headers: { 'X-API-Key' => 'gluetun-fixture-key' }).to_return(body: '{"port":51820}')
+      log = StringIO.new
+      allow_any_instance_of(Service::Helpers).to receive(:logger_instance).and_return(Logger.new(log))
+      Service::Seed.new
+      job = Qbop.allocate
+      allow(job).to receive(:sleep).and_throw(:loop_complete, true)
+      expect(catch(:loop_complete) { job.perform }).to be(true)
+      expect(log.string).to include('GLUETUN_ADDR needs destination confirmation in Settings.')
+      expect(log.string).not_to include('gluetun-fixture-key')
+      expect(probe).not_to have_been_requested
+
+      path = '/settings/integrations/gluetun_addr'
+      page = @client.get('/settings')
+      expect(page.status).to eq(200)
+      expect(page.body).to include('Confirm or move this integration')
+      expect(page.body).not_to include('gluetun-fixture-key')
+      response = @client.post(path, confirm_destination: 'yes', reuse_credentials: 'yes',
+                                    _csrf: token(page, path), destination_revision: form_revision(page, path),
+                                    action: 'migrate')
+      expect_settings_redirect(response)
+      expect(@client.get('/settings').body).to include('Integration destination confirmed')
+
+      start_synchronization.send(:run_loop_iteration)
+      expect(probe).to have_been_requested.twice
+      expect(Source[name: 'gluetun'].get_current_port).to eq(51_820)
+    end
   end
 
   def expect_settings_redirect(response)
@@ -258,7 +516,10 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
   def start_synchronization
     Service::Seed.new
     allow_any_instance_of(Service::Helpers).to receive(:logger_instance).and_return(Logger.new(StringIO.new))
-    Qbop.allocate.tap { |job| job.send(:initialize_dependencies) }
+    Qbop.allocate.tap do |job|
+      allow(job).to receive(:sleep)
+      job.send(:initialize_dependencies)
+    end
   end
 
   def status_api_get(path)
@@ -278,7 +539,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     forbidden + ['private-malformed-ciphertext', 'private-corrupt-key', 'enc:v1:']
   end
 
-  it 'renders all 25 settings with three settings-table queries including the theme lookup' do
+  it 'renders all 25 settings with five settings-table queries including the theme lookup' do
     output = StringIO.new
     logger = Logger.new(output)
     DB.loggers << logger
@@ -287,7 +548,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     expect(page.status).to eq(200)
     expect(page.body.scan('id="setting-card-').size).to eq(25)
-    expect(output.string.lines.count { |line| line.match?(/SELECT.*FROM [`"\[]?settings/i) }).to eq(3)
+    expect(output.string.lines.count { |line| line.match?(/SELECT.*FROM [`"\[]?settings/i) }).to eq(5)
   ensure
     DB.loggers.delete(logger)
   end
@@ -307,11 +568,12 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     def wireguard_api_import
       @status_api_token ||= ApiKey.issue('WireGuard regression').token
+      revision = settings.integration_revision(:opnsense_interface_addr)
       Rack::MockRequest.new(@app).post(
         '/api/tools/wireguard-import',
         'HTTP_AUTHORIZATION' => "Bearer #{@status_api_token}", 'CONTENT_TYPE' => 'application/json',
         input: { config: 'test-wireguard-input', instance_uuid: 'instance', peer_uuid: 'peer',
-                 rename_peer: true }.to_json
+                 rename_peer: true, destination_revision: revision }.to_json
       )
     end
 
@@ -335,12 +597,13 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       imported = @client.post('/wireguard-import', wireguardconfig: 'test-wireguard-input',
                                                    wireguardinstance: 'instance', wireguardpeer: 'peer',
                                                    wireguardrenamepeer: 'true',
+                                                   destination_revision: form_revision(page, '/wireguard-import'),
                                                    _csrf: @client.token_for('/wireguard-import'))
       expect(imported.status).to eq(200)
       expect(imported.body).to include('updated instance proton-instance and peer proton-peer')
       targets = status_api_get('/api/tools/wireguard-targets')
       expect(targets.status).to eq(200)
-      expect(JSON.parse(targets.body)).to eq('wireguard_targets' => { 'instances' => [], 'peers' => [] })
+      expect(JSON.parse(targets.body)).to include('wireguard_targets' => { 'instances' => [], 'peers' => [] })
       api_imported = wireguard_api_import
       expect(api_imported.status).to eq(200)
       expect(JSON.parse(api_imported.body)).to eq(
@@ -359,13 +622,13 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     %i[missing_key corrupt_key].each do |failure|
       it "uses authoritative ENV connection values without key access despite #{failure}" do
-        ENV.update('OPN_INTERFACE_ADDR' => 'https://env-firewall', 'OPN_SSL_VERIFY' => 'false',
+        ENV.update('OPN_INTERFACE_ADDR' => 'https://firewall', 'OPN_SSL_VERIFY' => 'TRUE',
                    'OPN_API_KEY' => 'env-private-key', 'OPN_API_SECRET' => 'env-private-secret')
         failure == :missing_key ? File.unlink(key_path) : File.write(key_path, 'corrupt-private-key-file')
         expect(Service::SettingsEncryption).not_to receive(:new)
         expect(Service::SettingsEncryptionKey).not_to receive(:new)
 
-        expect_working_wireguard(opnsense_interface_addr: 'https://env-firewall', opnsense_ssl_verify: false,
+        expect_working_wireguard(opnsense_interface_addr: 'https://firewall', opnsense_ssl_verify: true,
                                  opnsense_api_key: 'env-private-key', opnsense_api_secret: 'env-private-secret')
 
         if failure == :missing_key
@@ -377,7 +640,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     end
 
     %i[opnsense_api_key opnsense_api_secret missing_key corrupt_key].each do |failure| # rubocop:disable Metrics/BlockLength
-      it "fails closed before client construction for required credential failure #{failure}" do
+      it "fails closed before client construction for required credential failure #{failure}" do # rubocop:disable Metrics/BlockLength
         forbidden = Setting.select_map(:value) + [File.read(key_path), 'opn-private-key', 'opn-private-secret']
         case failure
         when :missing_key then File.unlink(key_path)
@@ -389,9 +652,13 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         expect(Service::ProtonWireguardRotation).not_to receive(:new)
         expect(@client.get('/settings').status).to eq(200)
         csrf = @client.token_for('/wireguard-import')
+        revision = settings.integration_revision(:opnsense_interface_addr)
         operations = [
           -> { @client.get('/tools') },
-          -> { @client.post('/wireguard-import', wireguardconfig: 'test-wireguard-input', _csrf: csrf) },
+          lambda {
+            @client.post('/wireguard-import', wireguardconfig: 'test-wireguard-input', _csrf: csrf,
+                                              destination_revision: revision)
+          },
           -> { status_api_get('/api/tools/wireguard-targets') },
           -> { wireguard_api_import }
         ]
@@ -943,7 +1210,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     expect(Service::Settings.new.value(:qbit_pass)).to eq('database-private-password')
     expect(File.read(key_path)).to eq(key_material)
     expect_settings_redirect(clear(:qbit_pass))
-    expect(Setting.count).to eq(0)
+    expect(Setting.select_map(:name)).to eq(['integration_destination_gluetun_addr'])
     expect(File.read(key_path)).to eq(key_material)
   end
 

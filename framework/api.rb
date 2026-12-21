@@ -133,19 +133,19 @@ module Framework
 
     get '/tools/wireguard-targets' do
       require_wireguard_import_available!
-      targets = Service::Opnsense.new(Service::Helpers.new.wireguard_config).wireguard_targets
+      config, revision = Service::Helpers.new.wireguard_connection
+      targets = Service::Opnsense.new(config).wireguard_targets
 
-      { 'wireguard_targets' => targets }
+      { 'wireguard_targets' => targets, 'destination_revision' => revision }
     rescue Service::IntegrationError => e
       error!({ 'error' => Service::IntegrationError.describe(e) }, 422)
     end
 
     post '/tools/wireguard-import' do
       require_wireguard_import_available!
+      config = Service::Helpers.new.wireguard_config(expected_revision: params['destination_revision'].to_s)
       wireguard = Service::ProtonWireguard.new.import(params['config'])
-      result = Service::ProtonWireguardRotation.new(
-        Service::Helpers.new.wireguard_config
-      ).rotate(
+      result = Service::ProtonWireguardRotation.new(config).rotate(
         wireguard,
         instance_uuid: params['instance_uuid'].to_s.strip,
         peer_uuid: params['peer_uuid'].to_s.strip,
@@ -154,7 +154,7 @@ module Framework
 
       status 200
       { 'wireguard_import' => result }
-    rescue Service::ProtonWireguardRotation::Busy => e
+    rescue Service::ProtonWireguardRotation::Busy, Service::IntegrationDestinations::StaleRevision => e
       error!({ 'error' => Service::IntegrationError.describe(e) }, 409)
     rescue Service::IntegrationError => e
       error!({ 'error' => Service::IntegrationError.describe(e) }, 422)
@@ -226,7 +226,7 @@ module Framework
         } }
     end
 
-    # Keep the legacy env_variables representations; only historically effective fields use resolved config.
+    # Keep legacy env_variables representations for fields that report raw ENV values.
     get '/about' do # rubocop:disable Metrics/BlockLength
       helpers = Service::Helpers.new
       settings = Service::Settings.new
@@ -256,10 +256,10 @@ module Framework
           'opn_interface_addr': helpers.redact_url_credentials(ENV['OPN_INTERFACE_ADDR']),
           'opn_alias_name': settings.value(:opnsense_alias_name),
           'opn_proton_alias_name': ENV['OPN_PROTON_ALIAS_NAME'],
-          'opn_ssl_verify': helpers.true?(ENV['OPN_SSL_VERIFY']),
+          'opn_ssl_verify': settings.value(:opnsense_ssl_verify),
           'qbit_skip': helpers.true?(ENV['QBIT_SKIP']),
           'qbit_addr': helpers.redact_url_credentials(ENV['QBIT_ADDR']),
-          'qbit_ssl_verify': helpers.true?(ENV['QBIT_SSL_VERIFY'])
+          'qbit_ssl_verify': settings.value(:qbit_ssl_verify)
         } }
     end
 

@@ -25,7 +25,7 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
   end
 
   def self.record_transition(previous_port:, new_port:, opnsense_skipped:, qbit_skipped:, detected_at: Time.now,
-                             source_name: 'proton') # rubocop:disable Metrics/ParameterLists
+                             source_name: 'proton', opnsense_target: nil) # rubocop:disable Metrics/ParameterLists,Metrics/MethodLength
     db.transaction do
       create(
         source_name: source_name,
@@ -33,14 +33,15 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
         new_port: new_port.to_i,
         detected_at: detected_at,
         opnsense_skipped: opnsense_skipped,
+        opnsense_target: opnsense_target,
         qbit_skipped: qbit_skipped
       ).tap { prune! }
     end
   end
 
-  def self.mark_synced(source, port, at: Time.now, source_name: 'proton')
+  def self.mark_synced(source, port, at: Time.now, source_name: 'proton', target: nil)
     columns = SYNC_COLUMNS.fetch(source.to_s)
-    transition = latest_for_port(port, source_name)
+    transition = latest_for_port(port, source_name, target:)
     return unless transition
     return transition if transition.public_send(columns[:synced_at]) && !transition.public_send(columns[:error_at])
 
@@ -48,9 +49,9 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
     transition
   end
 
-  def self.mark_error(source, port, at: Time.now, source_name: 'proton')
+  def self.mark_error(source, port, at: Time.now, source_name: 'proton', target: nil)
     columns = SYNC_COLUMNS.fetch(source.to_s)
-    transition = latest_for_port(port, source_name)
+    transition = latest_for_port(port, source_name, target:)
     return unless transition
 
     transition.update(columns[:synced_at] => nil, columns[:error_at] => at)
@@ -61,17 +62,11 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
     latest_for_port(port, source_name)&.sync_status(source) == 'error'
   end
 
-  # Used only to recover outstanding target work recorded before migration 009.
-  def self.pending_opnsense_error(port)
-    transition = where(new_port: port.to_i, opnsense_skipped: false)
-                 .exclude(opnsense_error_at: nil, opnsense_synced_at: nil)
-                 .order(Sequel.desc(:id)).first
-    transition if transition&.sync_status('opnsense') == 'error'
-  end
-
   # An applied target configuration resolves participating histories without changing their source attribution.
-  def self.mark_opnsense_applied(port, transition_ids:, at: Time.now)
-    where(id: transition_ids, new_port: port.to_i, opnsense_skipped: false).each do |transition|
+  def self.mark_opnsense_applied(port, transition_ids:, at: Time.now, target: nil)
+    transitions = where(id: transition_ids, new_port: port.to_i, opnsense_skipped: false)
+    transitions = transitions.where(opnsense_target: target) if target
+    transitions.each do |transition|
       next if transition.sync_status('opnsense') == 'synced'
 
       transition.update(opnsense_synced_at: at, opnsense_error_at: nil)
@@ -105,8 +100,14 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
     'pending'
   end
 
-  def self.latest_for_port(port, source_name)
-    where(new_port: port.to_i, source_name: source_name).order(Sequel.desc(:id)).first
+  def self.latest_for_port(port, source_name, target: nil)
+    transitions = where(new_port: port.to_i, source_name: source_name)
+    transitions = transitions.where(opnsense_target: target) if target
+    transitions.order(Sequel.desc(:id)).first
+  end
+
+  def self.identify_opnsense_target(port, source_name, pending_target, target)
+    latest_for_port(port, source_name, target: pending_target)&.update(opnsense_target: target)
   end
 
   def self.normalize_previous_port(port)

@@ -1,0 +1,88 @@
+require 'digest'
+require 'openssl'
+require 'securerandom'
+require_relative 'integration_url'
+
+module Service
+  # Destination records and opaque revisions shared by settings writes and client snapshots.
+  module IntegrationDestinations
+    class StaleRevision < IntegrationError; end
+    class ConfirmationRequired < IntegrationError; end
+
+    CREDENTIALS = {
+      gluetun_addr: %i[gluetun_api_key gluetun_user gluetun_pass].freeze,
+      opnsense_interface_addr: %i[opnsense_api_key opnsense_api_secret].freeze,
+      qbit_addr: %i[qbit_api_key qbit_user qbit_pass].freeze
+    }.freeze
+    OPTIONS = {
+      gluetun_addr: %i[gluetun_ssl_verify],
+      opnsense_interface_addr: %i[opnsense_ssl_verify opnsense_alias_name opnsense_skip],
+      qbit_addr: %i[qbit_ssl_verify qbit_skip]
+    }.transform_values(&:freeze).freeze
+    LABELS = {
+      gluetun_addr: 'GLUETUN_ADDR', opnsense_interface_addr: 'OPN_INTERFACE_ADDR', qbit_addr: 'QBIT_ADDR'
+    }.freeze
+    REVISION_KEY = SecureRandom.random_bytes(32).freeze
+    private_constant :REVISION_KEY
+
+    def self.address_key(key)
+      CREDENTIALS.keys.find { |address| keys(address).include?(key) }
+    end
+
+    def self.keys(address)
+      [address, *CREDENTIALS.fetch(address), *OPTIONS.fetch(address)]
+    end
+
+    def self.binding_key(address) = "integration_destination_#{address}"
+    def self.previous_key(address) = "integration_previous_#{address}"
+
+    def self.record(value)
+      return {} unless value
+
+      # Earlier changeset builds used an unversioned destination digest.
+      return { 'destination' => value } if value.match?(/\A[0-9a-f]{64}\z/)
+
+      JSON.parse(value)
+    rescue JSON::ParserError
+      raise IntegrationError.safe('Integration destination record is unreadable'), cause: nil
+    end
+
+    def self.revision(address, values)
+      OpenSSL::HMAC.hexdigest('SHA256', REVISION_KEY, Marshal.dump([address, values]))
+    end
+
+    def self.check_revision!(actual, expected)
+      return if actual == expected
+
+      raise StaleRevision.safe('Integration settings changed. Reload the page and try again.')
+    end
+
+    def self.parse(address, value)
+      IntegrationUrl.parse(value, setting: LABELS.fetch(address), allow_userinfo: address == :gluetun_addr)
+    end
+
+    def self.identity(address, value)
+      Digest::SHA256.hexdigest(IntegrationUrl.destination(parse(address, value)))
+    rescue IntegrationUrl::InvalidBaseUrl
+      nil
+    end
+
+    def self.legacy_url(address, value)
+      uri = parse(address, value)
+      uri.path = '' unless address == :gluetun_addr
+      uri.user = nil
+      uri.to_s
+    end
+
+    def self.effective_url(address, value, binding)
+      return legacy_url(address, value) if binding['legacy_address'] &&
+                                           identity(address, value) == binding['legacy_address']
+
+      value
+    end
+
+    def self.confirmation_required!(address)
+      raise ConfirmationRequired.safe("#{LABELS.fetch(address)} needs destination confirmation in Settings.")
+    end
+  end
+end

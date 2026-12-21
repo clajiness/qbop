@@ -12,7 +12,7 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
       opnsense_interface_addr: 'https://opnsense.local',
       opnsense_api_key: 'test_api_key',
       opnsense_api_secret: 'test_api_secret',
-      opnsense_ssl_verify: false
+      opnsense_ssl_verify: true
     }
   end
   let(:instance_uuid) { '11111111-1111-4111-8111-111111111111' }

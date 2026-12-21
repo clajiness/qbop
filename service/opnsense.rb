@@ -1,4 +1,4 @@
-require_relative 'integration_error'
+require_relative 'integration_http'
 
 module Service
   # The Opnsense class provides methods to interact with the OPNsense firewall API.
@@ -7,28 +7,41 @@ module Service
     WIREGUARD_API_TIMEOUT = 30
     WIREGUARD_RECONFIGURE_TIMEOUT = 300
     OPN_UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
+    ALIAS_NAME = /\A(?:[a-z]|(?:[a-z][a-z0-9_]|_[a-z0-9])[a-z0-9_]{0,29})\z/i
 
     class WireguardImportError < IntegrationError; end
     class AliasUpdateError < IntegrationError; end
 
     def initialize(config)
-      @config = config
+      @config = config.slice(:opnsense_interface_addr, :opnsense_api_key, :opnsense_api_secret, :opnsense_alias_name)
+                      .transform_values { |value| value.dup.freeze }.freeze
+      validate_wireguard_config if @config[:opnsense_interface_addr].to_s.empty?
       @conn = faraday_conn(config)
+    rescue WireguardImportError
+      raise
     rescue StandardError => e
       raise IntegrationError.safe("opnsense configuration failed: #{IntegrationError.describe(e)}"), cause: nil
     end
 
     def get_alias_uuid
-      response = @conn.get do |req|
-        req.url "/api/firewall/alias/get_alias_uuid/#{@config[:opnsense_alias_name]}"
+      name = @config[:opnsense_alias_name]
+      unless name.is_a?(String) && name.ascii_only? && ALIAS_NAME.match?(name)
+        raise IntegrationError.safe('OPN_ALIAS_NAME must be a valid OPNsense alias name')
       end
 
-      IntegrationError.json_object(response, 'opnsense alias UUID lookup')['uuid']
+      response = @conn.get do |req|
+        req.url "api/firewall/alias/get_alias_uuid/#{name}"
+      end
+
+      uuid = IntegrationError.json_object(response, 'opnsense alias UUID lookup')['uuid']
+      validate_alias_uuid!(uuid, IntegrationError)
+      uuid
     end
 
     def get_alias_value(uuid)
+      validate_alias_uuid!(uuid, IntegrationError)
       response = @conn.get do |req|
-        req.url '/api/firewall/alias/get'
+        req.url 'api/firewall/alias/get'
       end
 
       result = IntegrationError.json_object(response, 'opnsense alias read')
@@ -37,8 +50,9 @@ module Service
     end
 
     def set_alias_value(forwarded_port, uuid)
+      validate_alias_uuid!(uuid, AliasUpdateError)
       response = @conn.post do |req|
-        req.url "/api/firewall/alias/set_item/#{uuid}"
+        req.url "api/firewall/alias/set_item/#{uuid}"
         req.headers['Content-Type'] = 'application/json'
         req.body = { 'alias': { 'content': forwarded_port } }.to_json
       end
@@ -51,7 +65,7 @@ module Service
 
     def apply_changes
       @conn.post do |req|
-        req.url '/api/firewall/alias/reconfigure'
+        req.url 'api/firewall/alias/reconfigure'
       end
     end
 
@@ -92,7 +106,7 @@ module Service
     def save_wireguard_instance(uuid, payload)
       action = 'update the wireguard instance'
       response = request_json(
-        :post, "/api/wireguard/server/set_server/#{uuid}", action:, payload: { 'server' => payload }
+        :post, "api/wireguard/server/set_server/#{uuid}", action:, payload: { 'server' => payload }
       )
       expect_result(response, 'saved', action)
     end
@@ -100,7 +114,7 @@ module Service
     def save_wireguard_peer(uuid, payload)
       action = 'update the wireguard peer'
       response = request_json(
-        :post, "/api/wireguard/client/set_client/#{uuid}", action:, payload: { 'client' => payload }
+        :post, "api/wireguard/client/set_client/#{uuid}", action:, payload: { 'client' => payload }
       )
       expect_result(response, 'saved', action)
     end
@@ -109,7 +123,7 @@ module Service
       action = 'apply the wireguard configuration'
       response = request_json(
         :post,
-        '/api/wireguard/service/reconfigure',
+        'api/wireguard/service/reconfigure',
         action:, timeout: WIREGUARD_RECONFIGURE_TIMEOUT
       )
       expect_result(response, 'ok', action)
@@ -117,7 +131,7 @@ module Service
 
     def wireguard_runtime
       response = request_json(
-        :get, '/api/wireguard/service/show', action: 'read wireguard runtime', query: { 'rowCount' => '-1' }
+        :get, 'api/wireguard/service/show', action: 'read wireguard runtime', query: { 'rowCount' => '-1' }
       )
       records = response['rows']
       return records if records.is_a?(Array)
@@ -127,10 +141,16 @@ module Service
 
     private
 
+    def validate_alias_uuid!(uuid, error_class)
+      return if uuid.is_a?(String) && uuid.ascii_only? && OPN_UUID.match?(uuid)
+
+      raise error_class.safe('opnsense alias UUID is missing or invalid')
+    end
+
     def wireguard_target_records(type)
       endpoint = type == 'server' ? 'search_server' : 'search_client'
       response = request_json(
-        :get, "/api/wireguard/#{type}/#{endpoint}",
+        :get, "api/wireguard/#{type}/#{endpoint}",
         action: "list wireguard #{type} targets", query: { 'rowCount' => '-1' }
       )
       records = response.fetch('rows', []).filter_map { |row| wireguard_target_record(type, row) }
@@ -148,7 +168,7 @@ module Service
     def get_wireguard_record(type, uuid)
       endpoint = type == 'server' ? 'get_server' : 'get_client'
       subject = type == 'server' ? 'instance' : 'peer'
-      response = request_json(:get, "/api/wireguard/#{type}/#{endpoint}/#{uuid}", action: "read wireguard #{subject}")
+      response = request_json(:get, "api/wireguard/#{type}/#{endpoint}/#{uuid}", action: "read wireguard #{subject}")
       response.fetch(type) do
         raise WireguardImportError.safe("opnsense did not return the existing #{subject}")
       end
@@ -180,12 +200,12 @@ module Service
     end
 
     def faraday_conn(config)
-      Faraday.new(
-        url: config[:opnsense_interface_addr],
-        ssl: { verify: config[:opnsense_ssl_verify] },
-        request: REQUEST_TIMEOUT
+      IntegrationHttp.connection(
+        @config[:opnsense_interface_addr],
+        setting: 'OPN_INTERFACE_ADDR', verify: config[:opnsense_ssl_verify], timeout: REQUEST_TIMEOUT
       ) do |faraday|
-        faraday.request :authorization, :basic, config[:opnsense_api_key], config[:opnsense_api_secret]
+        key, secret = @config.values_at(:opnsense_api_key, :opnsense_api_secret)
+        faraday.headers['Authorization'] = Faraday::Utils.basic_header_from(key, secret)
       end
     end
   end

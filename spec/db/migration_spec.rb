@@ -29,7 +29,8 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
     expect(unique_source_id_index?(db, :counters)).to eq(true)
     expect(db.schema(:counters).to_h).to include(
       pending_apply_port: include(type: :integer, allow_null: true, ruby_default: nil),
-      pending_apply_transition_ids: include(type: :string, allow_null: true, ruby_default: nil)
+      pending_apply_transition_ids: include(type: :string, allow_null: true, ruby_default: nil),
+      opnsense_inactive_pending_applies: include(type: :string, allow_null: true, ruby_default: nil)
     )
     expect(db.table_exists?(:port_transitions)).to eq(true)
     expect(db.schema(:port_transitions).to_h).to include(
@@ -84,18 +85,24 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
 
     run_migrations(db)
     expect(db[:settings].count).to eq(0)
-    original_data.each { |table, rows| expect(db[table].all).to eq(rows) }
+    expect_original_rows(db, original_data)
     db[:settings].insert(name: 'loop_freq', value: '60')
     run_migrations(db)
     expect(db[:settings].get(:value)).to eq('60')
 
     Sequel::Migrator.run(db, 'db/migrate', target: 9)
     expect(db.table_exists?(:settings)).to be(false)
-    original_data.each { |table, rows| expect(db[table].all).to eq(rows) }
+    expect_original_rows(db, original_data)
 
     run_migrations(db)
     expect(db[:settings].count).to eq(0)
-    original_data.each { |table, rows| expect(db[table].all).to eq(rows) }
+    expect_original_rows(db, original_data)
+  end
+
+  def expect_original_rows(db, original_data)
+    original_data.each do |table, rows|
+      expect(db[table].all.map { |row| row.except(:opnsense_target, :opnsense_inactive_pending_applies) }).to eq(rows)
+    end
   end
 
   it 'retains stored settings across a database restart' do
@@ -184,7 +191,8 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
 
     run_migrations(db)
     expect(db[:counters][id: counter_id]).to eq(
-      counter_before.merge(pending_apply_port: nil, pending_apply_transition_ids: nil)
+      counter_before.merge(pending_apply_port: nil, pending_apply_transition_ids: nil, opnsense_target: nil,
+                           opnsense_inactive_pending_applies: nil)
     )
     db[:counters].where(id: counter_id).update(
       pending_apply_port: 23_456, pending_apply_transition_ids: JSON.generate([transition_id])

@@ -186,6 +186,7 @@
   -H "Authorization: Bearer $QBOP_API_KEY" \
   "$QBOP_URL/api/tools/wireguard-targets"</code></pre>
     <pre><code>{
+  "destination_revision": "...",
   "wireguard_targets": {
     "instances": [{"uuid":"...","name":"proton-instance","interface":"wg0"}],
     "peers": [{"uuid":"...","name":"proton-peer"}]
@@ -202,6 +203,7 @@
       <li><code>config</code> — required protonvpn wireguard configuration text, at most 16 KiB.</li>
       <li><code>instance_uuid</code> — required UUID from <code>/api/tools/wireguard-targets</code>.</li>
       <li><code>peer_uuid</code> — required UUID from <code>/api/tools/wireguard-targets</code>.</li>
+      <li><code>destination_revision</code> — required value from the same response as the selected targets.</li>
       <li><code>rename_peer</code> — optional boolean; when true, renames the peer from a valid proton server comment.</li>
     </ul>
     <pre><code>curl --fail-with-body \
@@ -214,11 +216,12 @@
   "config": "[Interface]\nPrivateKey = ...\n...",
   "instance_uuid": "11111111-1111-4111-8111-111111111111",
   "peer_uuid": "22222222-2222-4222-8222-222222222222",
+  "destination_revision": "...",
   "rename_peer": false
 }
 JSON</code></pre>
     <pre><code>{"wireguard_import":{"instance_name":"proton-instance","peer_name":"proton-peer"}}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>409</code> if another rotation is running, <code>422</code> for invalid input or a failed rotation, <code>503</code> when <code>OPN_SKIP=true</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>409</code> if the revision is stale or another rotation is running, <code>422</code> for invalid input or a failed rotation, <code>503</code> when <code>OPN_SKIP=true</code></p>
   </fieldset>
 </section>
 <br>

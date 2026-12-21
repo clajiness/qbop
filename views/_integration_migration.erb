@@ -1,0 +1,31 @@
+<% action = "/settings/integrations/#{address.key}" %>
+<details class="setting-card form-group">
+  <summary>Confirm or move this integration</summary>
+  <p>qbop tests the candidate connection before saving it. Leave the address blank to confirm the configured URL.</p>
+  <form action="<%= action %>" method="post" autocomplete="off">
+    <%= request.env.fetch('rodauth').csrf_tag(action) %>
+    <input type="hidden" name="destination_revision" value="<%= h(@integration_revisions.fetch(address.key)) %>" />
+    <% if address.environment_override? %>
+    <p>ENV destination <code><%= h(address.display_value) %></code></p>
+    <% else %>
+    <label>New address <input name="address_value" type="url" /></label>
+    <% end %>
+    <% entries.select(&:secret?).reject(&:environment_override?).each do |entry| %>
+    <label><%= h(entry.label) %> <input name="<%= entry.key %>" type="password" autocomplete="new-password" /></label>
+    <% end %>
+    <label><input type="checkbox" name="reuse_credentials" value="yes" /> Authorize using configured credentials, including ENV credentials, at this destination</label>
+    <label><input type="checkbox" name="confirm_destination" value="yes" required /> I approve this destination and the credentials selected above</label>
+    <button type="submit" name="action" value="migrate">Test and activate</button>
+  </form>
+  <% if @previous_integrations.include?(address.key) %>
+  <form action="<%= action %>" method="post">
+    <%= request.env.fetch('rodauth').csrf_tag(action) %>
+    <input type="hidden" name="destination_revision" value="<%= h(@integration_revisions.fetch(address.key)) %>" />
+    <label>Previous address, required if it was never confirmed <input name="address_value" type="url" /></label>
+    <label><input type="checkbox" name="reuse_credentials" value="yes" /> Authorize current ENV credentials for the previous destination</label>
+    <label><input type="checkbox" name="confirm_destination" value="yes" required /> Confirm action on previous settings</label>
+    <button type="submit" name="action" value="restore">Test and restore</button>
+    <button type="submit" name="action" value="discard">Discard previous settings</button>
+  </form>
+  <% end %>
+</details>

@@ -46,6 +46,9 @@
     <% end %>
     <form action="/settings/<%= entry.key %>" method="post" class="setting-form form-group" autocomplete="off">
       <%= request.env.fetch('rodauth').csrf_tag("/settings/#{entry.key}") %>
+      <% if (revision = @integration_revisions[Service::IntegrationDestinations.address_key(entry.key)]) %>
+      <input type="hidden" name="destination_revision" value="<%= h(revision) %>" />
+      <% end %>
       <div class="setting-editor">
         <% if entry.redacted_url? %>
         <label for="setting-<%= entry.key %>">Replacement URL</label>
@@ -59,10 +62,16 @@
     <% if entry.database_value_present? %>
     <form action="/settings/<%= entry.key %>/delete" method="post" class="setting-clear-form form-group">
       <%= request.env.fetch('rodauth').csrf_tag("/settings/#{entry.key}/delete") %>
+      <% if revision %>
+      <input type="hidden" name="destination_revision" value="<%= h(revision) %>" />
+      <% end %>
       <button class="btn btn-default btn-ghost" type="submit">Clear qbop override</button>
     </form>
     <% end %>
   </fieldset>
+  <% end %>
+  <% if (address = entries.find { |entry| Service::IntegrationDestinations::CREDENTIALS.key?(entry.key) }) %>
+    <%= erb :_integration_migration, locals: { address: address, entries: entries }, layout: false %>
   <% end %>
 </details>
 <% end %>
