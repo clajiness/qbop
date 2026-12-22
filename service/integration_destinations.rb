@@ -8,6 +8,7 @@ module Service
   module IntegrationDestinations
     class StaleRevision < IntegrationError; end
     class ConfirmationRequired < IntegrationError; end
+    class Disabled < IntegrationError; end
 
     CREDENTIALS = {
       gluetun_addr: %i[gluetun_api_key gluetun_user gluetun_pass].freeze,

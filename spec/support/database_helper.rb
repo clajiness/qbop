@@ -28,6 +28,19 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
     Service::SynchronizationConfiguration.reset if defined?(Service::SynchronizationConfiguration)
   end
 
+  def self.observe_opnsense_status!
+    settings = Service::Settings.new
+    settings.set(:opnsense_interface_addr, 'https://status.test') unless settings.value(:opnsense_interface_addr)
+    settings.set(:opnsense_alias_name, 'status_alias') unless settings.value(:opnsense_alias_name)
+    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target.select_opnsense_target('observed-fixture-target')
+    scope = Service::SynchronizationConfiguration.opnsense_alias_scope(
+      settings.integration_destination(:opnsense_interface_addr), settings.value(:opnsense_alias_name)
+    )
+    Service::SynchronizationConfiguration.observe_opnsense(scope, target.counter.opnsense_target)
+    target
+  end
+
   def self.initialize_database
     Object.send(:remove_const, :DB) if defined?(DB)
     @database = Sequel.sqlite

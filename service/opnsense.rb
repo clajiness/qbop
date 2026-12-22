@@ -38,14 +38,17 @@ module Service
       uuid
     end
 
-    def get_alias_value(uuid)
+    def get_alias_value(uuid, exact_port: false)
       validate_alias_uuid!(uuid, IntegrationError)
       response = @conn.get do |req|
         req.url 'api/firewall/alias/get'
       end
 
       result = IntegrationError.json_object(response, 'opnsense alias read')
-      alias_content = result.dig('alias', 'aliases', 'alias', uuid, 'content')
+      path = ['alias', 'aliases', 'alias', uuid, 'content']
+      alias_content = path.reduce(result) { |node, key| node[key] if node.is_a?(Hash) }
+      return exact_alias_port(alias_content) if exact_port
+
       alias_content.values[0]['value'].to_i
     end
 
@@ -140,6 +143,15 @@ module Service
     end
 
     private
+
+    def exact_alias_port(content)
+      entry = content.values.first if content.is_a?(Hash) && content.size == 1
+      value = entry['value'] if entry.is_a?(Hash)
+      port = value.to_i if value.to_s.match?(/\A[0-9]{1,5}\z/)
+      return port if port&.between?(1, 65_535)
+
+      raise IntegrationError.safe('OPNsense alias read did not return exactly one valid port')
+    end
 
     def validate_alias_uuid!(uuid, error_class)
       return if uuid.is_a?(String) && uuid.ascii_only? && OPN_UUID.match?(uuid)

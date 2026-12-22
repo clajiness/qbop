@@ -1016,6 +1016,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
   it 'always requires an API key independently of browser authentication' do
     issued_key = ApiKey.issue('application spec')
     request = Rack::MockRequest.new(app)
+    SpecDatabase.observe_opnsense_status!
 
     expect(request.get('/api/stats').status).to eq(401)
     expect(request.get('/api/stats', bearer_auth(issued_key.token)).status).to eq(200)
@@ -1089,7 +1090,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     end
   end
 
-  it 'renders API documentation without embedded key-management controls or endpoint links' do
+  it 'renders API documentation without embedded key-management controls or endpoint links' do # rubocop:disable Metrics/BlockLength
     create_account
     client = ApplicationSessionClient.new(app)
     login(client)
@@ -1098,7 +1099,9 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
     expect(docs_page.body).to include(
       'api reference', '/api/health', 'Authorization: Bearer &lt;api-key&gt;', 'href="/api-keys"',
-      'POST</strong> <code>/api/tools/pubkey</code>', 'protonvpn', 'opnsense', 'qbittorrent', 'wireguard', 'ruby'
+      'POST</strong> <code>/api/tools/pubkey</code>', 'protonvpn', 'opnsense', 'qbittorrent', 'wireguard', 'ruby',
+      'acknowledged reconfigure and matching saved alias readback', 'the running firewall port is unknown',
+      'historical maximum in seconds across all opnsense destinations and aliases'
     )
     expect(docs_page.body).not_to include(
       'action="/api-keys"', 'action="/api-docs/keys"',

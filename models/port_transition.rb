@@ -18,7 +18,7 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
 
   def after_save
     super
-    db.after_commit do
+    db.after_commit(savepoint: true) do
       Framework::Events.publish(:history_changed)
       Framework::Events.publish(:status_changed)
     end
@@ -62,8 +62,8 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
     latest_for_port(port, source_name)&.sync_status(source) == 'error'
   end
 
-  # An applied target configuration resolves participating histories without changing their source attribution.
-  def self.mark_opnsense_applied(port, transition_ids:, at: Time.now, target: nil)
+  # Record configuration reconciliation for participating histories using the existing API fields.
+  def self.mark_opnsense_apply_acknowledged(port, transition_ids:, at: Time.now, target: nil)
     transitions = where(id: transition_ids, new_port: port.to_i, opnsense_skipped: false)
     transitions = transitions.where(opnsense_target: target) if target
     transitions.each do |transition|
@@ -120,7 +120,10 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
     expired_ids = order(Sequel.desc(:detected_at), Sequel.desc(:id))
                   .offset(RETENTION_LIMIT)
                   .select_map(:id)
-    where(id: expired_ids).delete if expired_ids.any?
+    return if expired_ids.empty?
+
+    where(id: expired_ids).delete
+    Source[name: 'opnsense']&.prune_opnsense_transition_ids
   end
   private_class_method :prune!
 end

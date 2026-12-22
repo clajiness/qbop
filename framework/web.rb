@@ -208,37 +208,34 @@ module Framework
         halt 422, 'configuration must be provided in the request body'
       end
 
-      if opnsense_skipped?
-        load_wireguard_targets
-      else
-        begin
-          input = request.POST
-          @wireguard_instance_uuid = input['wireguardinstance'].to_s.strip
-          @wireguard_peer_uuid = input['wireguardpeer'].to_s.strip
-          config = Service::Helpers.new.wireguard_config(expected_revision: input['destination_revision'].to_s)
-          config_text = wireguard_config_input(input)
-          wireguard = Service::ProtonWireguard.new.import(config_text)
-          result = Service::ProtonWireguardRotation.new(config).rotate(
+      begin
+        input = request.POST
+        @wireguard_instance_uuid = input['wireguardinstance'].to_s.strip
+        @wireguard_peer_uuid = input['wireguardpeer'].to_s.strip
+        helpers = Service::Helpers.new
+        result = helpers.with_wireguard_config(expected_revision: input['destination_revision'].to_s) do |config|
+          wireguard = Service::ProtonWireguard.new.import(wireguard_config_input(input))
+          Service::ProtonWireguardRotation.new(config).rotate(
             wireguard,
             instance_uuid: @wireguard_instance_uuid,
             peer_uuid: @wireguard_peer_uuid,
-            rename_peer: Service::Helpers.new.true?(input['wireguardrenamepeer'])
-          )
-          @wireguard_result = "updated instance #{result[:instance_name]} and peer #{result[:peer_name]}"
-          activity_succeeded!
-        rescue Service::IntegrationDestinations::StaleRevision => e
-          stale_destination = true
-          status 409
-          initialize_unloaded_wireguard_targets
-          @wireguard_error = Service::IntegrationError.describe(e)
-        rescue Service::ProtonWireguardRotation::Busy => e
-          status 409
-          @wireguard_error = Service::IntegrationError.describe(e)
-        rescue Service::IntegrationError => e
-          @wireguard_error = Service::IntegrationError.describe(e)
-        ensure
-          load_wireguard_targets unless stale_destination
+            rename_peer: helpers.true?(input['wireguardrenamepeer'])
+          ) { Source[name: 'opnsense']&.invalidate_opnsense_acknowledgment }
         end
+        @wireguard_result = "updated instance #{result[:instance_name]} and peer #{result[:peer_name]}"
+        activity_succeeded!
+      rescue Service::IntegrationDestinations::Disabled
+        @wireguard_import_unavailable = WIREGUARD_IMPORT_UNAVAILABLE
+      rescue Service::IntegrationDestinations::StaleRevision, Service::ProtonWireguardRotation::Busy,
+             Service::IntegrationSynchronization::Busy => e
+        conflict = true
+        status 409
+        initialize_unloaded_wireguard_targets
+        @wireguard_error = Service::IntegrationError.describe(e)
+      rescue Service::IntegrationError => e
+        @wireguard_error = Service::IntegrationError.describe(e)
+      ensure
+        load_wireguard_targets unless conflict || @wireguard_import_unavailable
       end
 
       erb :tools
@@ -424,31 +421,43 @@ module Framework
         source_id: nil, source_name: @port_source_name, current_port: nil, same_port: 0,
         updated_at: nil, last_checked: nil
       )
-      @opn_stats = stats['opnsense']
       @qbit_stats = stats['qbit']
 
       @port_connected = helpers.connected_to_service?(@port_stats.last_checked, loop_frequency: config.loop_freq)
-      @opn_connected = helpers.connected_to_service?(@opn_stats.last_checked, loop_frequency: config.loop_freq)
       @qbit_connected = helpers.connected_to_service?(@qbit_stats.last_checked, loop_frequency: config.loop_freq)
 
       @port_delta = helpers.time_delta_to_s(@port_stats.last_checked, @port_stats.updated_at)
-      @opn_delta = helpers.time_delta_to_s(@opn_stats.last_checked, @opn_stats.updated_at)
       @qbit_delta = helpers.time_delta_to_s(@qbit_stats.last_checked, @qbit_stats.updated_at)
 
       @opn_skip = config.opnsense_skip
       @qbit_skip = config.qbit_skip
 
       @port_longest_time_on_same_port = helpers.seconds_to_s(@port_stats.same_port)
-      @opn_longest_time_on_same_port = helpers.seconds_to_s(@opn_stats.same_port)
+      @opn_longest_time_on_same_port = helpers.seconds_to_s(stats['opnsense']&.same_port || 0)
       @qbit_longest_time_on_same_port = helpers.seconds_to_s(@qbit_stats.same_port)
 
       @transition = PortTransition.where(new_port: @port_stats.current_port,
                                          source_name: @port_source_name).order(Sequel.desc(:id)).first
-      @opn_sync_status = if Source[name: 'opnsense'].counter&.pending_apply_port
-                           'pending'
-                         else
-                           @transition&.sync_status('opnsense')
-                         end
+      load_opnsense_status(config, helpers)
+    end
+
+    def load_opnsense_status(config, helpers)
+      target = Service::SynchronizationConfiguration.opnsense_status_source(settings_service)
+      @opn_stats = target&.opnsense_status_stat || Stat::Snapshot.new(
+        source_id: nil, source_name: 'opnsense', current_port: 0, same_port: 0, updated_at: nil, last_checked: nil
+      )
+      @opn_connected = helpers.connected_to_service?(@opn_stats.last_checked, loop_frequency: config.loop_freq)
+      @opn_delta = helpers.time_delta_to_s(@opn_stats.last_checked, @opn_stats.updated_at)
+      @opn_saved_port = target&.opnsense_saved_port
+      @opn_apply_status = opnsense_apply_status(target)
+    end
+
+    def opnsense_apply_status(target)
+      return 'unknown' unless target
+      return 'pending' if target.pending_apply_port
+
+      acknowledged_port = target.opnsense_acknowledged_port
+      acknowledged_port && acknowledged_port == @port_stats.current_port ? 'acknowledged' : 'unknown'
     end
 
     def load_logs

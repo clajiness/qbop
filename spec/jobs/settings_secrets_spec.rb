@@ -113,7 +113,7 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
     end
   end
 
-  it 'keeps the startup credential snapshot and existing client after later writes and deletes' do
+  it 'keeps the startup snapshot private and pauses credential changes until restart' do
     settings.set(:gluetun_api_key, 'private-original-api-key')
     allow(Service::Gluetun).to receive(:new).and_call_original
     job.send(:initialize_dependencies)
@@ -129,11 +129,17 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
 
     expect(job.instance_variable_get(:@config)).to eq(original_config)
     expect(Service::Gluetun).to have_received(:new).once
-    expect(request).to have_been_requested.twice
+    expect(request).not_to have_been_requested
     expect(Service::Helpers.new.env_variables[:gluetun_api_key]).to be_nil
     expect(File.exist?(key_path)).to be(true)
-    expect(output.string).to include('starting qbop', 'Gluetun returned')
+    expect(output.string).to include('starting qbop', 'Restart qbop to resume synchronization')
     expect(output.string).not_to include('private-original-api-key', 'private-replacement-api-key', 'enc:v1:')
+
+    restarted_request = stub_request(:get, 'http://gluetun:8000/v1/portforward')
+                        .with { |req| !req.headers.key?('X-Api-Key') }.to_return(body: '{"port":51820}')
+    job.send(:initialize_dependencies)
+    job.send(:run_loop_iteration)
+    expect(restarted_request).to have_been_requested.once
   end
 
   it 'keeps DB credentials and request exception details out of the formatted runtime job log' do

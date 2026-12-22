@@ -76,7 +76,8 @@ module Framework
       config = synchronization_configuration
       port_source = config.port_source
       @port_stats = stats[port_source]
-      @opn_stats = stats['opnsense']
+      opnsense = Service::SynchronizationConfiguration.opnsense_status_source(@synchronization_settings)
+      @opn_stats = opnsense&.opnsense_status_stat
       @qbit_stats = stats['qbit']
 
       { 'port_source' => port_source,
@@ -89,11 +90,11 @@ module Framework
             'connected': helpers.connected_to_service?(@port_stats&.last_checked, loop_frequency: config.loop_freq)
           },
           'opnsense' => {
-            'current_port': @opn_stats.current_port,
-            'last_changed': @opn_stats.updated_at,
-            'last_checked': @opn_stats.last_checked,
-            'delta': helpers.time_delta(@opn_stats.last_checked, @opn_stats.updated_at),
-            'connected': helpers.connected_to_service?(@opn_stats.last_checked, loop_frequency: config.loop_freq)
+            'current_port': @opn_stats&.current_port || 0,
+            'last_changed': @opn_stats&.updated_at,
+            'last_checked': @opn_stats&.last_checked,
+            'delta': helpers.time_delta(@opn_stats&.last_checked, @opn_stats&.updated_at),
+            'connected': helpers.connected_to_service?(@opn_stats&.last_checked, loop_frequency: config.loop_freq)
           },
           'qbit' => {
             'current_port': @qbit_stats.current_port,
@@ -106,7 +107,7 @@ module Framework
         'records' => {
           'longest_time_on_same_port' => {
             'proton': @port_stats&.same_port,
-            'opnsense': @opn_stats.same_port,
+            'opnsense': stats['opnsense']&.same_port || 0,
             'qbit': @qbit_stats.same_port
           }
         } }.merge(synchronization_pending_metadata)
@@ -135,20 +136,24 @@ module Framework
     post '/tools/wireguard-import' do
       error!({ 'error' => 'config must be provided in the request body' }, 422) if request.GET.key?('config')
 
-      require_wireguard_import_available!
       input = request.POST
-      config = Service::Helpers.new.wireguard_config(expected_revision: input['destination_revision'].to_s)
-      wireguard = Service::ProtonWireguard.new.import(input['config'])
-      result = Service::ProtonWireguardRotation.new(config).rotate(
-        wireguard,
-        instance_uuid: input['instance_uuid'].to_s.strip,
-        peer_uuid: input['peer_uuid'].to_s.strip,
-        rename_peer: Service::Helpers.new.true?(input['rename_peer'])
-      )
+      helpers = Service::Helpers.new
+      result = helpers.with_wireguard_config(expected_revision: input['destination_revision'].to_s) do |config|
+        wireguard = Service::ProtonWireguard.new.import(input['config'])
+        Service::ProtonWireguardRotation.new(config).rotate(
+          wireguard,
+          instance_uuid: input['instance_uuid'].to_s.strip,
+          peer_uuid: input['peer_uuid'].to_s.strip,
+          rename_peer: helpers.true?(input['rename_peer'])
+        ) { Source[name: 'opnsense']&.invalidate_opnsense_acknowledgment }
+      end
 
       status 200
       { 'wireguard_import' => result }
-    rescue Service::ProtonWireguardRotation::Busy, Service::IntegrationDestinations::StaleRevision => e
+    rescue Service::IntegrationDestinations::Disabled
+      error!({ 'error' => WIREGUARD_IMPORT_UNAVAILABLE }, 503)
+    rescue Service::ProtonWireguardRotation::Busy, Service::IntegrationSynchronization::Busy,
+           Service::IntegrationDestinations::StaleRevision => e
       error!({ 'error' => Service::IntegrationError.describe(e) }, 409)
     rescue Service::IntegrationError => e
       error!({ 'error' => Service::IntegrationError.describe(e) }, 422)
@@ -269,7 +274,7 @@ module Framework
       config = synchronization_configuration
       port_source = config.port_source
       @port_stats = stats[port_source]
-      @opn_stats = stats['opnsense']
+      @opn_stats = Service::SynchronizationConfiguration.opnsense_status_source(@synchronization_settings)&.stat
       @qbit_stats = stats['qbit']
       service_status = lambda do |source_stats|
         helpers.connected_to_service?(source_stats&.last_checked, loop_frequency: config.loop_freq) ? 200 : 503

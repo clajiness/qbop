@@ -292,6 +292,9 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     )
     allow(opnsense).to receive(:save_wireguard_instance)
     allow(opnsense).to receive(:reconfigure_wireguard)
+    checkpoint = double
+    expect(checkpoint).to receive(:call).ordered
+    expect(opnsense).to receive(:save_wireguard_instance).with(instance_uuid, 'enabled' => '0').ordered
     expect(opnsense).to receive(:save_wireguard_peer).with(
       peer_uuid, new_peer.merge('name' => 'Proton_US-IL661')
     )
@@ -301,7 +304,7 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
       instance_uuid: instance_uuid,
       peer_uuid: peer_uuid,
       rename_peer: true
-    )
+    ) { checkpoint.call }
 
     expect(result).to eq(instance_name: 'proton-instance', peer_name: 'Proton_US-IL661')
   end

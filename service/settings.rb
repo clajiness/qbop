@@ -3,6 +3,7 @@ require_relative 'settings_encryption'
 require_relative 'settings_resolution'
 require_relative 'settings_metadata'
 require_relative 'integration_destinations'
+require_relative 'integration_synchronization'
 
 module Service
   # Resolves settings and coordinates transactional writes to integration overrides.
@@ -153,9 +154,13 @@ module Service
       Destinations.revision(address, [persisted, environment])
     end
 
-    # Keep the revision, effective URL and credentials in one SQLite snapshot.
-    def integration_connection(address, expected_revision: nil)
+    # Check availability and revision before resolving credentials, in the same SQLite snapshot.
+    def integration_connection(address, expected_revision: nil, disabled_by: nil)
       Setting.db.transaction(mode: :immediate) do
+        if disabled_by && resolve_setting(DEFINITIONS.fetch(disabled_by)).value.to_s.downcase == 'true'
+          raise Destinations::Disabled.safe('Integration is disabled.')
+        end
+
         check_integration_revision!(address, expected_revision) unless expected_revision.nil?
         config = integration_values(address)
         bind_integration!(address, config)
@@ -185,6 +190,10 @@ module Service
       Destinations.keys(address).to_h do |key|
         [key, resolve_setting(DEFINITIONS.fetch(key), stored_values:).value]
       end
+    end
+
+    def integration_destination(address)
+      effective_connection_value(address, address)
     end
 
     def integration_storage(address)
@@ -222,10 +231,12 @@ module Service
     end
 
     def discard_previous_integration!(address, revision:)
-      Setting.db.transaction(mode: :immediate) do
-        check_integration_revision!(address, revision)
-        replace_row(Destinations.previous_key(address), nil)
-        write_binding(address, binding_record(address))
+      IntegrationSynchronization.exclusive(address) do
+        Setting.db.transaction(mode: :immediate) do
+          check_integration_revision!(address, revision)
+          replace_row(Destinations.previous_key(address), nil)
+          write_binding(address, binding_record(address))
+        end
       end
     end
 
@@ -262,18 +273,34 @@ module Service
       plaintext
     end
 
-    def change_integration_setting(key, revision:, deleting: false)
+    def change_integration_setting(key, revision:, deleting: false) # rubocop:disable Metrics/AbcSize,Metrics/MethodLength,Metrics/CyclomaticComplexity
       address_key = Destinations.address_key(key)
       return yield unless address_key
 
-      Setting.db.transaction(mode: :immediate) do
-        check_integration_revision!(address_key, revision) unless revision.nil?
-        binding, had_credentials = binding_before_write(address_key)
-        yield
-        update_integration_binding(address_key, key, binding, had_credentials:, deleting:)
+      IntegrationSynchronization.update(address_key) do |running_revision|
+        watch_connection = running_revision && (key == address_key || Destinations::CREDENTIALS.fetch(address_key).include?(key))
+        Setting.db.transaction(mode: :immediate) do
+          check_integration_revision!(address_key, revision) unless revision.nil?
+          previous = effective_connection_value(address_key, key) if watch_connection
+          binding, had_credentials = binding_before_write(address_key)
+          yield
+          update_integration_binding(address_key, key, binding, had_credentials:, deleting:)
+          [nil, watch_connection && previous != effective_connection_value(address_key, key)]
+        end
       end
     rescue IntegrationError => e
       raise ValidationError, IntegrationError.describe(e), cause: nil
+    end
+
+    def effective_connection_value(address, key)
+      definition = DEFINITIONS.fetch(key)
+      value = resolve_setting(definition).value
+      return value unless key == address
+
+      Destinations.identity(address, Destinations.effective_url(address, value, binding_record(address)))
+    rescue ConfigurationError
+      # A lost encryption key must not prevent clearing an unreadable credential.
+      Setting[name: definition.fetch(:name)]&.value
     end
 
     def binding_before_write(address)

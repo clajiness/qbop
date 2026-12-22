@@ -107,6 +107,8 @@ Empty ENV placeholders generally let saved values take effect. Some retain their
 
 Run `docker compose restart qbop` after saving a setting marked **Restart required**. `UI_MODE`, `LOG_LINES`, and `LOG_REVERSE` apply on the next request.
 
+Changing an effective integration URL or credential pauses that integration's background synchronization until restart. A cycle already working with the previous connection can finish before the settings change is saved.
+
 Status and health use the running job's settings. The About page shows configured values, including changes awaiting a restart. See [API](#api) for pending-restart metadata.
 
 ### Moving from ENV to Settings
@@ -440,7 +442,7 @@ You can optionally rename the peer using a validated name derived from Proton's 
 
 ### Import sequence and rollback
 
-The import waits for each OPNsense apply and reports the result. A lock in the data volume prevents overlapping imports. Competing requests receive a conflict response.
+The import waits for each OPNsense apply and reports the result. qbop coordinates imports and rollback with background alias synchronization and OPNsense settings changes. A lock in the data volume also prevents overlapping imports. A competing import receives `409`. If a settings change or migration reports that OPNsense is busy, retry after the current operation finishes.
 
 During an import, qbop:
 
@@ -497,11 +499,21 @@ Stats and history show downstream synchronization status for OPNsense and qBitto
 | Status | Meaning |
 | :--- | :--- |
 | `pending` | Synchronization has not completed. |
-| `synced` | The integration is synchronized with the forwarded port. |
+| `synced` | qBittorrent is synchronized with the forwarded port. For new OPNsense reconciliation, qbop received a reconfigure acknowledgment and read back the intended saved port. |
 | `error` | The most recent synchronization write failed; check the logs for the detailed reason. |
 | `skipped` | The integration was skipped. |
 
-The status panel shows OPNsense as `pending` whenever persisted apply work remains, including during port-source outages. History continues to show each transition's recorded result.
+The status panel shows the last observed saved OPNsense alias port and the current apply status after a successful read for the configured destination and alias. Until the configured target has a usable observation, the status panel shows unknown values and API stats use the startup values, including `current_port: 0`. Health reports 503 for an enabled target without a usable observation. After a successful read, the panel can still show `pending` during port-source outages. The running firewall port is unknown. History keeps the recorded result for each transition. The OPNsense API history fields `status` and `synced_at` retain their existing format. In API stats, `opnsense.current_port` reports the saved alias until the selected target has an acknowledged configuration update. Afterward it reports the tracked configuration port and can lag a later saved change while its apply is pending.
+
+The OPNsense longest-port record is a historical maximum across all destinations and aliases. The browser shows it in the longest-time section, and the API exposes the same record in seconds as `records.longest_time_on_same_port.opnsense`.
+
+#### OPNsense recovery
+
+qbop records one reconfigure acknowledgment for the selected destination and alias after a fresh read returns exactly the intended saved port. This record avoids redundant reloads across polls and restarts. Changing the target, observing a different saved port, or initiating a reload invalidates it. A matching saved alias requires an apply when there is pending work or no acknowledgment for that port. The first poll of a matching alias after an upgrade may reload the firewall once. During repeated apply failures, qbop leaves a read-only poll between further retries for the same port.
+
+Reconfigure reloads the whole firewall. Its response and the saved alias readback cannot establish which configuration the running firewall loaded. A delayed write can still take effect after an acknowledgment, and changes between reads can go unseen. Each unacknowledged save leaves a recovery marker for its port and alias. Acknowledgment completes local work for the participating transitions while retaining the marker. History retention removes expired transition references, including for inactive destinations.
+
+On upgrade, pending work without a recorded destination is archived with its transition references before selecting a target. The original history keeps its recorded outcome. qbop opens new work for the currently configured target through the usual destination checks.
 
 ### Live web updates
 

@@ -21,8 +21,11 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
   end
   let(:job) { Qbop.allocate }
   let(:opnsense) do
-    instance_double(Service::Opnsense, get_alias_uuid: 'alias-uuid', get_alias_value: 22_222,
-                                       set_alias_value: nil, apply_changes: double(status: 200))
+    apply_response = double(status: 200, body: '{"status":"ok"}')
+    instance_double(Service::Opnsense, get_alias_uuid: 'alias-uuid', apply_changes: apply_response).tap do |client|
+      allow(client).to receive(:set_alias_value) { |port, _uuid| @alias_port = port }
+      allow(client).to receive(:get_alias_value) { @alias_port || 22_222 }
+    end
   end
   let(:qbit) do
     instance_double(Service::Qbit, qbt_app_preferences: 22_222, qbt_app_set_preferences: double(status: 200))

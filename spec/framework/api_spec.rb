@@ -266,6 +266,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'uses normalized configured frequency before synchronization initialization without capturing it' do
+    SpecDatabase.observe_opnsense_status!
     DB[:stats].update(last_checked: Time.now - 20)
     ENV['LOOP_FREQ'] = 'invalid'
     expect(api_get('/api/health').status).to eq(200)
@@ -294,6 +295,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'requires the same valid Bearer credential for every API endpoint' do
+    SpecDatabase.observe_opnsense_status!
     missing = api_get('/api/stats', token: nil)
     invalid = api_get('/api/stats', token: "#{ApiKey::TOKEN_PREFIX}#{'0' * 64}")
     basic = api_get('/api/stats', token: @api_token, scheme: 'Basic')
@@ -344,6 +346,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     end
 
     it 'applies the GET permission to automatic HEAD requests' do
+      SpecDatabase.observe_opnsense_status!
       read = ApiKey.issue('status').token
       wireguard = ApiKey.issue('operator', scope: 'wireguard').token
       client = Rack::MockRequest.new(app)
@@ -355,6 +358,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'updates last use only after successful authentication' do
+    SpecDatabase.observe_opnsense_status!
     expect(api_get('/api/health', token: nil).status).to eq(401)
     expect(api_get('/api/health', token: "#{ApiKey::TOKEN_PREFIX}#{'0' * 64}").status).to eq(401)
     expect(@api_key.refresh.last_used_at).to be_nil
@@ -427,8 +431,9 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       opnsense_skipped: false, qbit_skipped: false
     )
     PortTransition.mark_error('opnsense', 23_456, source_name: 'proton')
-    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target = SpecDatabase.observe_opnsense_status!
     target.set_current_port(34_567)
+    target.observe_opnsense_saved_port(34_567)
     target.set_pending_apply(23_456, [pending.id])
 
     histories = response_json(api_get('/api/history'))['history'].to_h { |row| [row['id'], row] }
@@ -484,6 +489,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'returns healthy status when all services checked in recently' do
+    SpecDatabase.observe_opnsense_status!
     response = api_get('/api/health')
 
     expect(response.status).to eq(200)
@@ -500,6 +506,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'ignores skipped services for health status' do
+    SpecDatabase.observe_opnsense_status!
     ENV['QBIT_SKIP'] = 'true'
     DB[:stats].where(source_id: Source[name: 'qbit'].id).update(last_checked: Time.now - 10_000)
 
@@ -674,8 +681,32 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(response.body).not_to include('distinctive-skipped-api-private-config-value', 'PrivateKey')
   end
 
+  it 'rejects an API import when OPNsense is disabled before the integration lock is acquired' do
+    settings = Service::Settings.new
+    settings.set(:opnsense_skip, true)
+    revision = settings.integration_revision(:opnsense_interface_addr)
+    settings.delete(:opnsense_skip)
+    helper = allow_any_instance_of(Service::Helpers)
+    helper.to receive(:with_wireguard_config).and_wrap_original do |import, **args, &block|
+      settings.set(:opnsense_skip, true)
+      import.call(**args, &block)
+    end
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    response = api_post('/api/tools/wireguard-import', { config: 'synthetic-config', destination_revision: revision })
+
+    expect(response.status).to eq(503)
+    expect(response_json(response)).to eq('error' => described_class::WIREGUARD_IMPORT_UNAVAILABLE)
+  end
+
   it 'completes a ProtonVPN WireGuard rotation without returning its private values' do # rubocop:disable Metrics/BlockLength
     ENV['OPN_SKIP'] = 'false'
+    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target.select_opnsense_target('active-alias')
+    target.set_pending_apply(23_456, [])
+    target.complete_opnsense_apply(23_456)
+    target.set_pending_apply(34_567, [])
     instance_uuid = '11111111-1111-4111-8111-111111111111'
     peer_uuid = '22222222-2222-4222-8222-222222222222'
     parsed = {
@@ -691,7 +722,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       instance_uuid: instance_uuid,
       peer_uuid: peer_uuid,
       rename_peer: true
-    ).and_return(instance_name: 'proton-instance', peer_name: 'Proton_US-IL661')
+    ).and_yield.and_return(instance_name: 'proton-instance', peer_name: 'Proton_US-IL661')
 
     response = api_post(
       '/api/tools/wireguard-import',
@@ -708,6 +739,9 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(body['wireguard_import']).to eq(
       'instance_name' => 'proton-instance', 'peer_name' => 'Proton_US-IL661'
     )
+    current = Source[name: 'opnsense']
+    expect(current.opnsense_acknowledged_port).to be_nil
+    expect(current.pending_apply_port).to eq(34_567)
     expect(response.body).not_to include('private-key', 'distinctive-private-config-value', '[Interface]')
   end
 
@@ -768,6 +802,31 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
 
     expect(response.status).to eq(409)
     expect(response_json(response)['error']).to include('wireguard rotation is already in progress')
+  end
+
+  it 'returns conflict before parsing an import while background OPNsense work holds the integration lock' do
+    address = :opnsense_interface_addr
+    coordinator = Service::IntegrationSynchronization
+    snapshots = coordinator.capture { {} }
+    ready = Queue.new
+    release = Queue.new
+    background = Thread.new do
+      coordinator.run(address, snapshots) do
+        ready << true
+        release.pop
+      end
+    end
+    Timeout.timeout(3) { ready.pop }
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    response = api_post('/api/tools/wireguard-import', { config: '[Interface]' })
+
+    expect(response.status).to eq(409)
+    expect(response_json(response)['error']).to include('OPNsense is busy')
+  ensure
+    release << true
+    background&.join
   end
 
   it 'returns the rollback outcome when a synchronous WireGuard rotation fails' do

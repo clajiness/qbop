@@ -3,6 +3,9 @@ require_relative 'integration_destinations'
 module Service
   # The Rack app and synchronizer share a process. Coordinate activation with in-flight checks.
   module IntegrationSynchronization
+    class Busy < IntegrationError; end
+
+    OPNSENSE = :opnsense_interface_addr
     Snapshot = Struct.new(:revision, :stale)
     private_constant :Snapshot
 
@@ -19,25 +22,51 @@ module Service
 
     def self.activate(address, config)
       candidate_revision = revision(address, config)
-      @locks.fetch(address).synchronize do
+      update(address) { |running_revision| [yield, running_revision != candidate_revision] }
+    end
+
+    # Lock order is integration, configuration, SQLite. The configuration lock
+    # is only held for local work, so other integrations can finish their I/O.
+    def self.update(address)
+      exclusive(address) do
         @configuration_lock.synchronize do
-          result = yield
           snapshot = @running[address]
-          snapshot.stale = true if snapshot && snapshot.revision != candidate_revision
+          result, changed = yield snapshot&.revision
+          snapshot.stale = true if snapshot && changed
           result
         end
       end
     end
 
-    def self.run(address, snapshots)
-      @locks.fetch(address).synchronize do
-        if snapshots.fetch(address).stale
-          label = IntegrationDestinations::LABELS.fetch(address)
-          raise IntegrationError.safe("#{label} configuration changed. Restart qbop to resume synchronization.")
-        end
-
+    def self.run(address, snapshots, source: nil)
+      exclusive(address) do
+        check_running!(snapshots, source, address)
         yield
       end
+    end
+
+    # WireGuard can hold OPNsense for several requests. Other callers can retry
+    # rather than waiting behind it with an HTTP thread or a synchronization cycle.
+    def self.exclusive(address, &block)
+      lock = @locks.fetch(address)
+      return lock.synchronize(&block) unless address == OPNSENSE
+      raise Busy.safe('OPNsense is busy with another operation. Try again shortly.') unless lock.try_lock
+
+      begin
+        yield
+      ensure
+        lock.unlock
+      end
+    end
+
+    def self.check_running!(snapshots, *addresses)
+      stale = @configuration_lock.synchronize do
+        addresses.compact.find { |key| snapshots.fetch(key).stale }
+      end
+      return unless stale
+
+      label = IntegrationDestinations::LABELS.fetch(stale)
+      raise IntegrationError.safe("#{label} configuration changed. Restart qbop to resume synchronization.")
     end
 
     def self.revision(address, config)

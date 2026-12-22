@@ -27,6 +27,8 @@
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/stats</code></legend>
     <p>returns current port, connection state, check/change times, and longest time on the same port for the selected port source, opnsense, and qbittorrent. <code>port_source</code> identifies the active source. legacy <code>protonvpn</code> and record <code>proton</code> keys represent that selected source for compatibility.</p>
+    <p>for opnsense, <code>current_port</code> shows the saved alias until the selected target has an acknowledged configuration update. it can lag later saved changes while an apply is pending. before a usable read of the configured target, <code>current_port</code> is <code>0</code>. the running firewall port is unknown.</p>
+    <p><code>records.longest_time_on_same_port.opnsense</code> is the historical maximum in seconds across all opnsense destinations and aliases configured in qbop.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
   -H "Authorization: Bearer $QBOP_API_KEY" \
@@ -51,6 +53,7 @@
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/health</code></legend>
     <p>returns an http status for each integration. disabled opnsense or qbittorrent integrations are reported as <code>"skipped"</code>.</p>
+    <p>opnsense health reflects recent api checks for the configured destination and alias. the running firewall port is unknown.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
   -H "Authorization: Bearer $QBOP_API_KEY" \
@@ -112,6 +115,7 @@
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/history</code></legend>
     <p>returns port transitions in reverse chronological order with their <code>source</code> identity and opnsense and qbittorrent synchronization status. existing transitions remain associated with proton.</p>
+    <p>for new opnsense reconciliation, the compatibility fields <code>status: "synced"</code> and <code>synced_at</code> record an acknowledged reconfigure and matching saved alias readback. the running firewall port is unknown.</p>
     <ul>
       <li><code>page</code> — optional positive integer; defaults to <code>1</code>.</li>
       <li><code>per_page</code> — optional <code>25</code>, <code>50</code>, or <code>100</code>; defaults to <code>25</code>.</li>

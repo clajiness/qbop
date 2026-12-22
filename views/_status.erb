@@ -23,9 +23,10 @@
   <% if @opn_skip %>
   skipped per the OPN_SKIP setting
   <% else %>
-  current port: <%= h(@opn_stats.current_port) %><br>
-  <% if @opn_sync_status %>sync: <%= h(@opn_sync_status) %><br><% end %>
-  last changed: <%= h(@opn_stats.updated_at || 'unknown') %><br>
+  saved alias port: <%= h(@opn_saved_port || 'unknown') %><br>
+  apply: <%= h(@opn_apply_status) %><br>
+  running port: unknown<br>
+  last configuration update: <%= h(@opn_stats.updated_at || 'unknown') %><br>
   last checked: <%= h(@opn_stats.last_checked || 'unknown') %><br>
   &#916;: <%= h(@opn_delta) %>
   <% end %>
@@ -48,6 +49,6 @@
 <h4><em>longest time on same port</em></h4>
 <blockquote>
   <%= h(@port_source_name) %>: <%= h(@port_longest_time_on_same_port) %><br>
-  opnsense: <%= h(@opn_longest_time_on_same_port) %><br>
+  opnsense (all destinations and aliases): <%= h(@opn_longest_time_on_same_port) %><br>
   qbittorrent: <%= h(@qbit_longest_time_on_same_port) %>
 </blockquote>

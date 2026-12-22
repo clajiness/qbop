@@ -81,7 +81,7 @@ RSpec.describe PortTransition do # rubocop:disable Metrics/BlockLength
     unchanged = [older, unrelated, different_port, skipped, synced]
     before = unchanged.map { |record| record.refresh.values.dup }
 
-    described_class.mark_opnsense_applied(
+    described_class.mark_opnsense_apply_acknowledged(
       23_456, transition_ids: [origin, gluetun, different_port, skipped, synced].map(&:id), at: Time.at(20)
     )
 
@@ -104,7 +104,9 @@ RSpec.describe PortTransition do # rubocop:disable Metrics/BlockLength
     replacement = described_class.record_transition(**attributes, opnsense_target: 'replacement-firewall')
 
     described_class.mark_synced('opnsense', 23_456, target: 'replacement-firewall')
-    described_class.mark_opnsense_applied(23_456, transition_ids: [original.id], target: 'replacement-firewall')
+    described_class.mark_opnsense_apply_acknowledged(
+      23_456, transition_ids: [original.id], target: 'replacement-firewall'
+    )
 
     expect(original.refresh.sync_status('opnsense')).to eq('error')
     expect(replacement.refresh.sync_status('opnsense')).to eq('synced')

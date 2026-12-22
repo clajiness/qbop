@@ -197,6 +197,26 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(web_request.post('/wireguard-import').body).to include(Framework::Web::WIREGUARD_IMPORT_UNAVAILABLE)
   end
 
+  it 'rejects a browser import when OPNsense is disabled before the integration lock is acquired' do
+    settings = Service::Settings.new
+    settings.set(:opnsense_skip, true)
+    revision = settings.integration_revision(:opnsense_interface_addr)
+    settings.delete(:opnsense_skip)
+    helper = allow_any_instance_of(Service::Helpers)
+    helper.to receive(:with_wireguard_config).and_wrap_original do |import, **args, &block|
+      settings.set(:opnsense_skip, true)
+      import.call(**args, &block)
+    end
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    input = URI.encode_www_form(wireguardconfig: 'synthetic-config', destination_revision: revision)
+    response = web_request.post('/wireguard-import', input:)
+
+    expect(response.status).to eq(200)
+    expect(response.body).to include(Framework::Web::WIREGUARD_IMPORT_UNAVAILABLE)
+  end
+
   it 'renders the stats page without an update notification row' do
     response = web_request.get('/')
 
@@ -243,37 +263,36 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
         opnsense_skipped: false, qbit_skipped: false
       )
       PortTransition.mark_error('opnsense', 23_456, source_name: other)
-      target = Source[name: 'opnsense'].tap(&:seed_tables)
-      target.set_current_port(34_567)
+      target = SpecDatabase.observe_opnsense_status!
+      target.observe_opnsense_saved_port(34_567)
       target.set_pending_apply(23_456, [pending_history.id])
 
       response = web_request.get('/partials/status')
       expect(response.status).to eq(200)
       expect(response.body.split('<em>opnsense</em>').last.split('<em>qbittorrent</em>').first)
-        .to include('current port: 34567', 'sync: pending')
+        .to include('saved alias port: 34567', 'apply: pending', 'running port: unknown')
       expect(response.body.split('<em>qbittorrent</em>').last).to include('sync: synced')
       expect(old_history.refresh.values).to eq(old_values)
 
       # Acquisition outages leave the last assignment and pending target intact.
       source.stat.update(last_checked: Time.now - 10_000)
-      expect(web_request.get('/partials/status').body).to include('sync: pending')
+      expect(web_request.get('/partials/status').body).to include('apply: pending')
       expect(Source[name: 'opnsense'].pending_apply_port).to eq(23_456)
 
-      PortTransition.mark_opnsense_applied(23_456, transition_ids: target.pending_apply_transition_ids)
-      target.set_current_port(23_456)
-      target.clear_pending_apply
+      PortTransition.mark_opnsense_apply_acknowledged(23_456, transition_ids: target.pending_apply_transition_ids)
+      target.complete_opnsense_apply(23_456)
       response = web_request.get('/partials/status')
-      expect(response.body).to include('sync: synced')
-      expect(response.body).not_to include('sync: pending')
+      expect(response.body).to include('saved alias port: 23456', 'apply: acknowledged', 'running port: unknown')
+      expect(response.body).not_to include('apply: pending')
       expect(old_history.refresh.values).to eq(old_values)
     end
   end
 
   it 'shows pending apply work even when the selected source has no transition history' do
-    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target = SpecDatabase.observe_opnsense_status!
     target.set_pending_apply(23_456, [])
 
-    expect(web_request.get('/partials/status').body).to include('sync: pending')
+    expect(web_request.get('/partials/status').body).to include('apply: pending')
   end
 
   it 'stops showing pending after clearing a marker for a replaced port' do
@@ -281,16 +300,15 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       previous_port: 23_456, new_port: 12_345, opnsense_skipped: false, qbit_skipped: false
     )
     PortTransition.mark_synced('opnsense', 12_345)
-    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target = SpecDatabase.observe_opnsense_status!
     target.set_pending_apply(23_456, [history.id])
-    expect(web_request.get('/partials/status').body).to include('sync: pending')
+    expect(web_request.get('/partials/status').body).to include('apply: pending')
 
     target.clear_pending_apply
 
     response = web_request.get('/partials/status')
-    expect(response.body).to include('sync: synced')
-    expect(response.body.split('<em>opnsense</em>').last.split('<em>qbittorrent</em>').first)
-      .not_to include('sync: pending')
+    expect(response.body).to include('apply: unknown', 'running port: unknown')
+    expect(response.body).not_to include('apply: pending')
   end
 
   it 'masks Gluetun credentials on the about page' do
@@ -651,6 +669,10 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
 
   it 'does not render a pasted private configuration after a successful rename' do # rubocop:disable Metrics/BlockLength
     Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
+    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target.select_opnsense_target('active-alias')
+    target.set_pending_apply(23_456, [])
+    target.complete_opnsense_apply(23_456)
     submitted_config = '[Interface] distinctive-success-private-config-value'
     instance_uuid = '11111111-1111-4111-8111-111111111111'
     peer_uuid = '22222222-2222-4222-8222-222222222222'
@@ -666,7 +688,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       instance_uuid: instance_uuid,
       peer_uuid: peer_uuid,
       rename_peer: true
-    ).and_return(instance_name: 'proton-instance', peer_name: 'Proton_SE108')
+    ).and_yield.and_return(instance_name: 'proton-instance', peer_name: 'Proton_SE108')
 
     response = web_request.post(
       '/wireguard-import',
@@ -682,6 +704,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.status).to eq(200)
     expect(response.body).to include('updated instance proton-instance and peer Proton_SE108')
     expect(response.body).not_to include('distinctive-success-private-config-value')
+    expect(Source[name: 'opnsense'].opnsense_acknowledged_port).to be_nil
   end
 
   it 'does not render a pasted private configuration after a rotation failure' do
@@ -833,19 +856,22 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       previous_port: 11_111, new_port: 12_345, opnsense_skipped: false, qbit_skipped: false
     )
     pending = web_request.get('/partials/status')
-    expect(pending.body.scan('sync: pending').length).to eq(2)
+    expect(pending.body).to include('apply: unknown', 'sync: pending', 'running port: unknown')
 
-    PortTransition.mark_synced('opnsense', transition.new_port)
+    target = SpecDatabase.observe_opnsense_status!
+    target.set_pending_apply(transition.new_port, [transition.id])
+    PortTransition.mark_opnsense_apply_acknowledged(transition.new_port, transition_ids: [transition.id])
+    target.complete_opnsense_apply(transition.new_port)
     response = web_request.get('/partials/status')
     expect(response.status).to eq(200)
     expect(response['cache-control']).to eq('private, no-store')
-    expect(response.body).to include('current port: 12345', 'sync: synced', 'sync: pending')
+    expect(response.body).to include('saved alias port: 12345', 'apply: acknowledged', 'sync: pending')
     expect(response.body).not_to include('<!doctype', '<script', 'terminal-nav', '<form')
 
     PortTransition.mark_error('qbit', transition.new_port)
     expect(web_request.get('/partials/status').body).to include('sync: error')
     PortTransition.mark_synced('qbit', transition.new_port)
-    expect(web_request.get('/partials/status').body.scan('sync: synced').length).to eq(2)
+    expect(web_request.get('/partials/status').body).to include('sync: synced', 'apply: acknowledged')
   end
 
   it 'keeps log count and ordering in live requests and escapes logged HTML' do

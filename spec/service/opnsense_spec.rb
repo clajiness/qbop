@@ -127,6 +127,31 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
     expect(value).to eq(54_321)
   end
 
+  it 'reads a single saved alias port in string or integer form for post-apply verification' do
+    read = stub_request(:get, 'https://opnsense.local/api/firewall/alias/get')
+    client = described_class.new(config)
+
+    ['54321', 54_321].each do |value|
+      content = { '0' => { value: } }
+      read.to_return(body: { alias: { aliases: { alias: { alias_uuid => { content: } } } } }.to_json)
+      expect(client.get_alias_value(alias_uuid, exact_port: true)).to eq(54_321)
+    end
+  end
+
+  it 'rejects malformed or ambiguous saved alias content during verification without exposing it' do
+    read = stub_request(:get, 'https://opnsense.local/api/firewall/alias/get')
+    client = described_class.new(config)
+    invalid_values = [nil, {}, { '0' => '54321' }, { '0' => { value: '54321-private-content' } },
+                      { '0' => { value: 54_321.0 } }, { '0' => { value: '65536' } },
+                      { '0' => { value: '54321' }, '1' => { value: '54322' } }]
+
+    invalid_values.each do |content|
+      read.to_return(body: { alias: { aliases: { alias: { alias_uuid => { content: } } } } }.to_json)
+      expect { client.get_alias_value(alias_uuid, exact_port: true) }
+        .to raise_error(Service::IntegrationError, 'OPNsense alias read did not return exactly one valid port')
+    end
+  end
+
   [302, 400, 401, 403, 404, 429, 500, 503].each do |status|
     it "reports HTTP #{status} before parsing an alias response" do
       stub_request(:get, 'https://opnsense.local/api/firewall/alias/get')

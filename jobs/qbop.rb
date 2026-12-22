@@ -8,13 +8,21 @@ require_relative '../service/synchronization_configuration'
 class Qbop # rubocop:disable Metrics/ClassLength
   include SuckerPunch::Job
   SuckerPunch.shutdown_timeout = 1
+  WORKER_LOCK = Mutex.new
+  private_constant :WORKER_LOCK
 
   def perform
-    initialize_dependencies
-    log_startup
+    return unless WORKER_LOCK.try_lock
 
-    loop do
-      run_loop_iteration
+    begin
+      initialize_dependencies
+      log_startup
+
+      loop do
+        run_loop_iteration
+      end
+    ensure
+      WORKER_LOCK.unlock
     end
   end
 
@@ -76,24 +84,27 @@ class Qbop # rubocop:disable Metrics/ClassLength
   end
 
   def synchronize_from_port_source
-    if port_source_name == 'gluetun'
-      with_current_integration(:gluetun_addr, port_source_label) { synchronize_port(handle_port_forwarding) }
-    else
-      synchronize_port(handle_port_forwarding)
-    end
+    source = :gluetun_addr if port_source_name == 'gluetun'
+    port = if source
+             with_current_integration(source, port_source_label) { handle_port_forwarding }
+           else
+             handle_port_forwarding
+           end
+    synchronize_port(port, source:)
   end
 
-  def synchronize_port(forwarded_port)
+  def synchronize_port(forwarded_port, source: nil)
     return if forwarded_port.nil?
 
-    with_current_integration(:opnsense_interface_addr, 'OPNsense') { handle_opnsense(forwarded_port) }
-    with_current_integration(:qbit_addr, 'qBit') { handle_qbit(forwarded_port) }
+    with_current_integration(:opnsense_interface_addr, 'OPNsense', source:) { handle_opnsense(forwarded_port, source:) }
+    with_current_integration(:qbit_addr, 'qBit', source:) { handle_qbit(forwarded_port, source:) }
   end
 
-  def with_current_integration(address, label, &block)
-    Service::IntegrationSynchronization.run(address, @integration_snapshots, &block)
+  def with_current_integration(address, label, source: nil, &block)
+    Service::IntegrationSynchronization.run(address, @integration_snapshots, source:, &block)
   rescue Service::IntegrationError => e
     log_error(label, e)
+    nil
   end
 
   def port_source_label
@@ -104,23 +115,15 @@ class Qbop # rubocop:disable Metrics/ClassLength
     @port_source&.name || Service::PortSource.name(@config)
   end
 
-  def handle_port_forwarding # rubocop:disable Metrics/AbcSize,Metrics/MethodLength
+  def handle_port_forwarding # rubocop:disable Metrics/MethodLength
     raise @port_source_error if @port_source_error
 
     forwarded_port = @port_source.current_port
-    @port_data.set_last_checked if forwarded_port
-
     if forwarded_port.nil?
       @logger.error("#{port_source_label} didn't return a forwarded port.")
-    elsif forwarded_port == @port_data.get_current_port
-      @logger.info("#{port_source_label} returned the forwarded port #{forwarded_port}")
-      @port_data.set_updated_at unless @port_data.updated?
-      @port_data.set_same_port
     else
-      @logger.info("#{port_source_label} returned the new forwarded port #{forwarded_port}")
-      record_port_transition(@port_data.get_current_port, forwarded_port)
-      @port_data.set_current_port(forwarded_port)
-      @port_data.set_updated_at
+      changed = persist_port_observation(forwarded_port)
+      @logger.info("#{port_source_label} returned the #{'new ' if changed}forwarded port #{forwarded_port}")
     end
 
     forwarded_port
@@ -129,31 +132,77 @@ class Qbop # rubocop:disable Metrics/ClassLength
     nil
   end
 
-  def handle_opnsense(forwarded_port) # rubocop:disable Metrics/MethodLength
+  def persist_port_observation(forwarded_port) # rubocop:disable Metrics/MethodLength
+    @port_data.transaction do
+      @port_data.set_last_checked
+      previous_port = @port_data.get_current_port
+      if previous_port == forwarded_port
+        @port_data.set_updated_at unless @port_data.updated?
+        @port_data.set_same_port
+        false
+      else
+        record_port_transition(previous_port, forwarded_port)
+        @port_data.set_current_port(forwarded_port)
+        @port_data.set_updated_at
+        true
+      end
+    end
+  end
+
+  def handle_opnsense(forwarded_port, source: nil) # rubocop:disable Metrics/MethodLength
     if @helpers.true?(@config[:opnsense_skip])
       @logger.info('OPNsense check skipped')
       return
     end
 
-    raise @opnsense_error if @opnsense_error
-
-    uuid = @opnsense.get_alias_uuid
-    select_opnsense_target(uuid, forwarded_port)
-    alias_port = @opnsense.get_alias_value(uuid)
-
-    @opnsense_data.set_last_checked if alias_port
-
-    return apply_opnsense_changes(forwarded_port) if opnsense_apply_retry?(alias_port, forwarded_port)
-
-    @opnsense_data.set_current_port(alias_port)
-    return unless sync_target_port(@opnsense_data, alias_port, forwarded_port, 'OPNsense', 'opnsense')
-
-    update_opnsense_alias(forwarded_port, uuid)
+    uuid, action = check_opnsense_alias(forwarded_port, source)
+    case action
+    when :apply then apply_opnsense_changes(forwarded_port, uuid)
+    when :write then update_opnsense_alias(forwarded_port, uuid)
+    end
   rescue StandardError => e
     log_error('OPNsense', e)
   end
 
-  def handle_qbit(forwarded_port) # rubocop:disable Metrics/MethodLength
+  def check_opnsense_alias(forwarded_port, source) # rubocop:disable Metrics/MethodLength
+    raise @opnsense_error if @opnsense_error
+
+    uuid = @opnsense.get_alias_uuid
+    target = scoped_opnsense_target(opnsense_alias_scope, uuid)
+    Service::SynchronizationConfiguration.clear_opnsense_observation(unless_target: target)
+    alias_port = @opnsense.get_alias_value(uuid, exact_port: true)
+    Service::IntegrationSynchronization.check_running!(@integration_snapshots, source) if source
+    action = opnsense_action(uuid, alias_port, forwarded_port)
+    Service::SynchronizationConfiguration.observe_opnsense(opnsense_alias_scope, target)
+    [uuid, action]
+  rescue StandardError
+    Service::SynchronizationConfiguration.clear_opnsense_observation unless uuid
+    raise
+  end
+
+  def opnsense_action(uuid, alias_port, forwarded_port) # rubocop:disable Metrics/MethodLength,Metrics/CyclomaticComplexity
+    @opnsense_data.transaction do
+      # Source observation can prune history references in this counter.
+      @opnsense_data.counter.refresh
+      select_opnsense_target(uuid, forwarded_port)
+      @opnsense_data.observe_opnsense_saved_port(alias_port)
+      pending_port = @opnsense_data.pending_apply_port
+      next if @opnsense_data.defer_opnsense_apply_retry?(forwarded_port)
+
+      if alias_port == forwarded_port && @opnsense_data.opnsense_apply_required?(alias_port)
+        @opnsense_data.record_opnsense_apply(forwarded_port, opnsense_transition_id(forwarded_port))
+        next :apply
+      end
+      next :write if pending_port == forwarded_port.to_i
+
+      unless pending_port || @opnsense_data.unresolved_opnsense_save_ids(alias_port)
+        @opnsense_data.set_current_port(alias_port)
+      end
+      :write if sync_target_port(@opnsense_data, alias_port, forwarded_port, 'OPNsense', 'opnsense')
+    end
+  end
+
+  def handle_qbit(forwarded_port, source: nil) # rubocop:disable Metrics/MethodLength
     if @helpers.true?(@config[:qbit_skip])
       @logger.info('qBit check skipped')
       return
@@ -162,13 +211,13 @@ class Qbop # rubocop:disable Metrics/ClassLength
     raise @qbit_error if @qbit_error
 
     qbt_port = @qbit.qbt_app_preferences
-
-    @qbit_data.set_current_port(qbt_port)
-    @qbit_data.set_last_checked if qbt_port
-
-    return unless sync_target_port(@qbit_data, qbt_port, forwarded_port, 'qBit', 'qbit')
-
-    update_qbit_port(forwarded_port)
+    Service::IntegrationSynchronization.check_running!(@integration_snapshots, source) if source
+    write = @qbit_data.transaction do
+      @qbit_data.set_current_port(qbt_port)
+      @qbit_data.set_last_checked if qbt_port
+      sync_target_port(@qbit_data, qbt_port, forwarded_port, 'qBit', 'qbit')
+    end
+    update_qbit_port(forwarded_port) if write
   rescue StandardError => e
     log_error('qBit', e)
   end
@@ -201,64 +250,64 @@ class Qbop # rubocop:disable Metrics/ClassLength
   end
 
   def update_opnsense_alias(forwarded_port, uuid)
+    previously_unresolved = @opnsense_data.transaction do
+      @opnsense_data.stage_opnsense_save(forwarded_port, opnsense_transition_id(forwarded_port))
+    end
     perform_sync_write('opnsense', forwarded_port) { @opnsense.set_alias_value(forwarded_port, uuid) }
-    remember_opnsense_apply(forwarded_port)
+    @opnsense_data.transaction { @opnsense_data.confirm_opnsense_save(forwarded_port, previously_unresolved:) }
 
-    @logger.info("OPNsense alias has been updated to #{forwarded_port}")
-    apply_opnsense_changes(forwarded_port)
+    @logger.info("OPNsense saved alias port #{forwarded_port}")
+    apply_opnsense_changes(forwarded_port, uuid)
   end
 
-  def apply_opnsense_changes(forwarded_port) # rubocop:disable Metrics/MethodLength
-    changes_status = perform_sync_write('opnsense', forwarded_port) { @opnsense.apply_changes.status }
+  def apply_opnsense_changes(forwarded_port, uuid)
+    @opnsense_data.transaction { @opnsense_data.begin_opnsense_apply(forwarded_port) }
+    perform_sync_write('opnsense', forwarded_port) { reconfigure_opnsense_alias(forwarded_port, uuid) }
 
-    if changes_status != 200
-      mark_transition(:mark_error, 'opnsense', forwarded_port)
-      @logger.error("OPNsense's change was not applied - #{Service::IntegrationError.http_failure(changes_status)}")
-      return
-    end
-
-    @logger.info('OPNsense alias applied successfully')
-    Source.db.transaction do
+    @opnsense_data.transaction do
       mark_source_updated(@opnsense_data, forwarded_port, 'opnsense')
-      PortTransition.mark_opnsense_applied(forwarded_port,
-                                           transition_ids: @opnsense_data.pending_apply_transition_ids,
-                                           target: @opnsense_target)
-      @opnsense_data.clear_pending_apply
+      PortTransition.mark_opnsense_apply_acknowledged(forwarded_port,
+                                                      transition_ids: @opnsense_data.pending_apply_transition_ids,
+                                                      target: @opnsense_target)
+      @opnsense_data.complete_opnsense_apply(forwarded_port)
     end
+    @logger.info('OPNsense acknowledged reconfigure and saved alias readback matched')
   end
 
-  def opnsense_apply_retry?(alias_port, forwarded_port)
-    return false unless alias_port.to_i == forwarded_port.to_i
-    return false unless @opnsense_data.pending_apply_port
-
-    if @opnsense_data.pending_apply_port != forwarded_port.to_i
-      @opnsense_data.clear_pending_apply
-      return false
+  def reconfigure_opnsense_alias(forwarded_port, uuid)
+    response = @opnsense.apply_changes
+    result = Service::IntegrationError.json_object(response, 'OPNsense alias apply')
+    unless response.status == 200 && result['status'] == 'ok'
+      raise Service::IntegrationError.safe('OPNsense did not confirm the alias apply')
     end
 
-    remember_opnsense_apply(forwarded_port)
-    true
+    saved_port = @opnsense.get_alias_value(uuid, exact_port: true)
+    return if saved_port == forwarded_port.to_i
+
+    @opnsense_data.transaction { @opnsense_data.observe_opnsense_saved_port(saved_port) }
+    raise Service::IntegrationError.safe('OPNsense saved alias port did not match after apply')
   end
 
   def opnsense_alias_scope
     destination = Service::IntegrationDestinations.identity(:opnsense_interface_addr, @config[:opnsense_interface_addr])
-    Digest::SHA256.hexdigest(JSON.generate([destination, @config[:opnsense_alias_name]])) if destination
+    Service::SynchronizationConfiguration.opnsense_alias_scope(destination, @config[:opnsense_alias_name])
+  end
+
+  def scoped_opnsense_target(scope, uuid)
+    Digest::SHA256.hexdigest(JSON.generate([scope, uuid.downcase])) if scope
   end
 
   def select_opnsense_target(uuid, port)
     scope = opnsense_alias_scope
     return unless scope
 
-    @opnsense_target = Digest::SHA256.hexdigest(JSON.generate([scope, uuid.downcase]))
+    @opnsense_target = scoped_opnsense_target(scope, uuid)
     @opnsense_data.select_opnsense_target(@opnsense_target)
     PortTransition.identify_opnsense_target(port, @port_source.name, scope, @opnsense_target)
   end
 
-  def remember_opnsense_apply(forwarded_port)
-    ids = @opnsense_data.pending_apply_port == forwarded_port.to_i ? @opnsense_data.pending_apply_transition_ids : []
-    transition = PortTransition.latest_for_port(forwarded_port, @port_source.name, target: @opnsense_target)
-    # Register only history observed while writing or retrying this target, never an ID range.
-    @opnsense_data.set_pending_apply(forwarded_port.to_i, (ids + [transition&.id]).compact.uniq)
+  def opnsense_transition_id(port)
+    PortTransition.latest_for_port(port, @port_source.name, target: @opnsense_target)&.id
   end
 
   def update_qbit_port(forwarded_port)
@@ -272,8 +321,8 @@ class Qbop # rubocop:disable Metrics/ClassLength
       return
     end
 
+    @qbit_data.transaction { mark_source_updated(@qbit_data, forwarded_port, 'qbit') }
     @logger.info("qBit port has been updated to #{forwarded_port}")
-    mark_source_updated(@qbit_data, forwarded_port, 'qbit')
   end
 
   def mark_source_updated(source_data, forwarded_port, history_source)

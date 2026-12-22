@@ -29,10 +29,10 @@ module Service
       raise Error.safe(IntegrationError.describe(e)), cause: nil
     end
 
-    def rotate(wireguard, instance_uuid:, peer_uuid:, rename_peer: false)
+    def rotate(wireguard, instance_uuid:, peer_uuid:, rename_peer: false, &before_changes)
       peer_name = requested_peer_name(wireguard, rename_peer)
       selection = validate_request(instance_uuid: instance_uuid, peer_uuid: peer_uuid)
-      with_lock { perform_rotation(wireguard, peer_name: peer_name, **selection) }
+      with_lock { perform_rotation(wireguard, peer_name: peer_name, **selection, &before_changes) }
     end
 
     private
@@ -45,6 +45,7 @@ module Service
       begin
         prepare_rotation(state)
         prepare_address_policy(state, wireguard)
+        yield if block_given?
         set_instance_enabled(state, false)
         @opnsense.reconfigure_wireguard
         verify_instance_stopped(state)

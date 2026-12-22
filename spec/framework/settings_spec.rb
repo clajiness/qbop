@@ -330,7 +330,9 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       settings.set(:required_attempts, 1)
       settings.set(:qbit_addr, old_qbit_url)
       settings.set(:qbit_api_key, 'old-fixture-key')
-      firewall = instance_double(Service::Opnsense, get_alias_uuid: 'alias-uuid', get_alias_value: 51_820)
+      apply_response = double(status: 200, body: '{"status":"ok"}')
+      firewall = instance_double(Service::Opnsense, get_alias_uuid: 'alias-uuid',
+                                                    get_alias_value: 51_820, apply_changes: apply_response)
       allow(Service::Opnsense).to receive(:new).and_return(firewall)
       @firewall = firewall
       @old_read = stub_request(:get, "#{old_qbit_api}/app/preferences")
@@ -366,6 +368,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       start_synchronization.send(:run_loop_iteration)
       expect(candidate).to have_been_requested.twice
       expect(candidate_write).to have_been_requested.once
+      expect(@firewall).to have_received(:apply_changes).once
     end
 
     it 'continues synchronization after failed and cancelled migrations' do
@@ -525,6 +528,132 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
   def status_api_get(path)
     @status_api_token ||= ApiKey.issue('status regression', scope: 'both').token
     Rack::MockRequest.new(@app).get(path, 'HTTP_AUTHORIZATION' => "Bearer #{@status_api_token}")
+  end
+
+  context 'OPNsense status for a replacement target' do # rubocop:disable Metrics/BlockLength
+    let(:original_address) { 'https://original-firewall.test' }
+    let(:original_alias) { 'original_alias' }
+    let(:original_uuid) { '11111111-1111-4111-8111-111111111111' }
+    let(:replacement_uuid) { '22222222-2222-4222-8222-222222222222' }
+    let(:opnsense_record) { 43_200 }
+
+    def alias_content(uuid, port = '51820')
+      JSON.generate(alias: { aliases: { alias: { uuid => { content: { '0' => { value: port } } } } } })
+    end
+
+    def expect_unobserved_opnsense_status # rubocop:disable Metrics/AbcSize
+      page = @client.get('/partials/status')
+      expect(page.body).to include('saved alias port: unknown', 'apply: unknown', 'running port: unknown')
+      expect(page.body).not_to include('apply: acknowledged', 'apply: pending', 'saved alias port: 51820')
+      stats = JSON.parse(status_api_get('/api/stats').body)
+      expect(stats.dig('stats', 'opnsense')).to eq(
+        'current_port' => 0, 'last_changed' => nil, 'last_checked' => nil, 'delta' => 'unknown', 'connected' => false
+      )
+      health = status_api_get('/api/health')
+      expect(health.status).to eq(503)
+      expect(JSON.parse(health.body).dig('health', 'opnsense')).to eq(503)
+    end
+
+    def expect_historical_opnsense_record
+      page = @client.get('/partials/status')
+      expect(page.body).to include('opnsense (all destinations and aliases): 0d, 12h, 0m, 0s')
+      stats = JSON.parse(status_api_get('/api/stats').body)
+      expect(stats.dig('records', 'longest_time_on_same_port', 'opnsense')).to be(opnsense_record)
+    end
+
+    before do
+      settings.set(:port_source, 'gluetun')
+      settings.set(:qbit_skip, true)
+      settings.set(:opnsense_interface_addr, original_address)
+      settings.set(:opnsense_alias_name, original_alias)
+      stub_request(:get, 'http://gluetun:8000/v1/portforward').to_return(body: '{"port":51820}')
+      stub_request(:get, "#{original_address}/api/firewall/alias/get_alias_uuid/#{original_alias}")
+        .to_return(body: JSON.generate(uuid: original_uuid))
+      stub_request(:get, "#{original_address}/api/firewall/alias/get").to_return(body: alias_content(original_uuid))
+      stub_request(:post, "#{original_address}/api/firewall/alias/reconfigure").to_return(body: '{"status":"ok"}')
+      start_synchronization.send(:run_loop_iteration)
+      Source[name: 'opnsense'].stat.update(same_port: opnsense_record)
+    end
+
+    it 'keeps same-target freshness but hides status when that alias resolves to a different UUID' do
+      WebMock.reset_executed_requests!
+      reconfigure = stub_request(:post, "#{original_address}/api/firewall/alias/reconfigure")
+      restarted = start_synchronization
+      expect_unobserved_opnsense_status
+      expect_historical_opnsense_record
+      restarted.send(:run_loop_iteration)
+      expect(@client.get('/partials/status').body).to include('apply: acknowledged')
+      expect(reconfigure).not_to have_been_requested
+
+      stub_request(:get, "#{original_address}/api/firewall/alias/get").to_timeout
+      restarted.send(:run_loop_iteration)
+      expect(@client.get('/partials/status').body).to include('apply: acknowledged')
+      expect(status_api_get('/api/health').status).to eq(200)
+
+      stub_request(:get, "#{original_address}/api/firewall/alias/get_alias_uuid/#{original_alias}")
+        .to_return(body: JSON.generate(uuid: replacement_uuid))
+      restarted.send(:run_loop_iteration)
+      expect_unobserved_opnsense_status
+      expect(reconfigure).not_to have_been_requested
+    end
+
+    replacements = { opnsense_alias_name: 'replacement_alias', opnsense_interface_addr: 'https://replacement-firewall.test' }
+    replacements.each do |key, value|
+      it "withholds status after changing #{key} until the replacement alias is readable" do # rubocop:disable Metrics/BlockLength
+        expect(@client.get('/partials/status').body).to include('saved alias port: 51820', 'apply: acknowledged')
+        expect_historical_opnsense_record
+        expect_settings_redirect(save(key, value))
+        expect_unobserved_opnsense_status
+        expect_historical_opnsense_record
+        WebMock.reset_executed_requests!
+
+        target = Source[name: 'opnsense']
+        history = PortTransition.first
+        original_history = history.values.dup
+        original_scope = target.counter.opnsense_target
+        target.set_pending_apply(51_820, [history.id])
+
+        configured = Service::Settings.new
+        address = configured.value(:opnsense_interface_addr)
+        alias_name = configured.value(:opnsense_alias_name)
+        resolve = stub_request(:get, "#{address}/api/firewall/alias/get_alias_uuid/#{alias_name}")
+                  .to_return(status: 404).then.to_return(body: JSON.generate(uuid: replacement_uuid))
+        read = stub_request(:get, "#{address}/api/firewall/alias/get")
+               .to_return(body: '{"alias":{}}').then.to_return(body: alias_content(replacement_uuid, '56789'))
+        apply = stub_request(:post, "#{address}/api/firewall/alias/reconfigure")
+                .to_return(status: 500).then.to_return(body: '{"status":"ok"}')
+        restarted = start_synchronization
+        expect_unobserved_opnsense_status
+        restarted.send(:run_loop_iteration)
+        expect_unobserved_opnsense_status
+        expect_historical_opnsense_record
+        expect(read).not_to have_been_requested
+        restarted.send(:run_loop_iteration)
+        expect_unobserved_opnsense_status
+        expect_historical_opnsense_record
+        expect(resolve).to have_been_requested.twice
+        expect(read).to have_been_requested.once
+        expect(apply).not_to have_been_requested
+        expect(Source[name: 'opnsense'].pending_apply_transition_ids).to eq([history.id])
+
+        stub_request(:get, 'http://gluetun:8000/v1/portforward').to_return(body: '{"port":56789}')
+        restarted.send(:run_loop_iteration)
+        expect(@client.get('/partials/status').body).to include('saved alias port: 56789', 'apply: pending')
+        stats = JSON.parse(status_api_get('/api/stats').body)
+        expect(stats.dig('stats', 'opnsense')).to include(
+          'current_port' => 56_789, 'last_changed' => nil, 'connected' => true
+        )
+        expect_historical_opnsense_record
+        restarted.send(:run_loop_iteration)
+        expect(@client.get('/partials/status').body).to include('saved alias port: 56789', 'apply: acknowledged')
+        expect_historical_opnsense_record
+        expect(status_api_get('/api/health').status).to eq(200)
+        expect(apply).to have_been_requested.twice
+        expect(history.refresh.values).to eq(original_history)
+        inactive = JSON.parse(Source[name: 'opnsense'].counter.opnsense_inactive_pending_applies)
+        expect(inactive[original_scope]).to eq([51_820, [history.id]])
+      end
+    end
   end
 
   def make_credential_unreadable(failure)
@@ -704,6 +833,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     end
 
     def expect_running_freshness(connected) # rubocop:disable Metrics/AbcSize,Metrics/MethodLength
+      SpecDatabase.observe_opnsense_status!
       %w[/ /partials/status].each do |path|
         response = @client.get(path)
         expect(response.status).to eq(200)
@@ -833,6 +963,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         original_config = job.instance_variable_get(:@config).dup
         Source[name: initial].stat.update(current_port: 12_345)
         DB[:stats].update(last_checked: Time.now)
+        SpecDatabase.observe_opnsense_status!
         expect(Source[name: target]).to be_nil
         Source.create(name: target).seed_tables if target_has_statistics
         expect(Qbop).not_to receive(:perform_async)
@@ -860,6 +991,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         start_synchronization
         Source[name: target].stat.update(current_port: 51_820)
         DB[:stats].update(last_checked: Time.now)
+        SpecDatabase.observe_opnsense_status!
         response = @client.get('/')
         expect(response.status).to eq(200)
         expect(response.body).to include('current port: 51820')
@@ -878,6 +1010,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         settings.set(key, initial)
         start_synchronization
         DB[:stats].update(last_checked: Time.now)
+        SpecDatabase.observe_opnsense_status!
         Source[name: source].stat.update(last_checked: Time.now - 10_000)
 
         expect_settings_redirect(save(key, (!initial).to_s))
@@ -892,6 +1025,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         expect(JSON.parse(health.body)['restart_required']).to be(true)
 
         start_synchronization
+        SpecDatabase.observe_opnsense_status!
         health = status_api_get('/api/health')
         expect(health.status).to eq(initial ? 503 : 200)
         expect(JSON.parse(health.body).dig('health', source)).to eq(initial ? 503 : 'skipped')

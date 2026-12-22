@@ -948,13 +948,14 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
     end
   end
 
-  it 'does not let an OIDC browser session authenticate API requests' do
+  it 'does not let an OIDC browser session authenticate API requests' do # rubocop:disable Metrics/BlockLength
     %w[proton opnsense qbit].each do |name|
       source = Source.create(name: name)
       Stat.create(source_id: source.id, current_port: 12_345, same_port: 60, last_checked: Time.now)
     end
     create_account
     client = OidcAuthenticationClient.new(build_full_app)
+    SpecDatabase.observe_opnsense_status!
     begin_authorization(client)
     callback = complete_authorization(client)
     expect(callback.status).to eq(302)

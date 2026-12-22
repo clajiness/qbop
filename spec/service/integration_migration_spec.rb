@@ -194,7 +194,7 @@ RSpec.describe Service::IntegrationMigration do # rubocop:disable Metrics/BlockL
     expect(identity.call('/tenant/%2B')).not_to eq(identity.call('/tenant/+'))
   end
 
-  it 'keeps an in-flight WireGuard operation and its restore writes on the original firewall' do # rubocop:disable Metrics/BlockLength
+  it 'keeps an in-flight WireGuard operation pinned and defers activation and settings edits on that firewall' do # rubocop:disable Metrics/BlockLength
     started = Queue.new
     resume = Queue.new
     uuid = '11111111-1111-4111-8111-111111111111'
@@ -211,28 +211,41 @@ RSpec.describe Service::IntegrationMigration do # rubocop:disable Metrics/BlockL
     settings.set(opnsense_key, url(original))
     settings.set(:opnsense_api_key, 'original-key')
     settings.set(:opnsense_api_secret, 'original-secret')
-    config, revision = Service::Helpers.new.wireguard_connection
-    client = Service::Opnsense.new(config)
+    revision = settings.integration_revision(opnsense_key)
     operation = Thread.new do
-      original_instance = client.wireguard_instance(uuid)
-      client.save_wireguard_instance(uuid, original_instance)
+      Service::Helpers.new.with_wireguard_config(expected_revision: revision) do |config|
+        client = Service::Opnsense.new(config)
+        original_instance = client.wireguard_instance(uuid)
+        client.save_wireguard_instance(uuid, original_instance)
+      end
     end
     Timeout.timeout(5) { started.pop }
 
-    described_class.new(settings).migrate(
-      opnsense_key,
-      revision:, url: url(replacement), reuse: false,
-      credentials: { 'opnsense_api_key' => 'replacement-key', 'opnsense_api_secret' => 'replacement-secret' }
-    )
+    migrate = lambda do
+      described_class.new(settings).migrate(
+        opnsense_key,
+        revision:, url: url(replacement), reuse: false,
+        credentials: { 'opnsense_api_key' => 'replacement-key', 'opnsense_api_secret' => 'replacement-secret' }
+      )
+    end
+    expect(&migrate).to raise_error(Service::Settings::ValidationError, /OPNsense is busy/)
+    expect { settings.set(:opnsense_api_key, 'concurrent-key', revision:) }
+      .to raise_error(Service::Settings::ValidationError, /OPNsense is busy/)
+    expect(settings.integration_revision(opnsense_key)).to eq(revision)
+    settings.set(qbit_key, 'https://unrelated.test')
+    expect(settings.value(qbit_key)).to eq('https://unrelated.test')
     resume << true
     Timeout.timeout(5) { operation.value }
+    migrate.call
 
     old_reads_and_writes = 2.times.map { original.requests.pop(true) }
     expect(old_reads_and_writes.map { |request| request[:method] }).to eq(%w[GET POST])
     expect(old_reads_and_writes.map { |request| request[:headers]['authorization'] })
       .to all(eq(Faraday::Utils.basic_header_from('original-key', 'original-secret')))
-    expect(2.times.map { replacement.requests.pop(true)[:method] }).to eq(%w[GET GET])
-    expect { Service::Helpers.new.wireguard_config(expected_revision: revision) }
+    expect(4.times.map { replacement.requests.pop(true)[:method] }).to all(eq('GET'))
+    expect do
+      Service::Helpers.new.with_wireguard_config(expected_revision: revision) { raise 'stale import admitted' }
+    end
       .to raise_error(Service::IntegrationDestinations::StaleRevision)
   ensure
     resume << true
