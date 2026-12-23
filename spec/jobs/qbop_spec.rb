@@ -49,50 +49,19 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     expect(actual).to eq([status, current_port])
   end
 
-  it 'lets only one worker run and releases ownership on exit' do
-    started = Queue.new
-    finish = Queue.new
-    competitor = described_class.allocate
-    allow(job).to receive(:initialize_dependencies)
-    allow(job).to receive(:run_loop_iteration) do
-      started << true
-      finish.pop
-      raise Sequel::DatabaseError, 'synthetic worker failure'
-    end
-    worker = Thread.new do
-      job.perform
-    rescue Sequel::DatabaseError
-      :failed
-    end
-    Timeout.timeout(3) { started.pop }
-
-    allow(competitor).to receive(:initialize_dependencies)
-    allow(competitor).to receive(:log_startup)
-    allow(competitor).to receive(:run_loop_iteration).and_throw(:stop, :started)
-    expect(catch(:stop) { competitor.perform }).to be_nil
-    expect(competitor).not_to have_received(:initialize_dependencies)
-
-    finish << true
-    expect(Timeout.timeout(3) { worker.value }).to eq(:failed)
-    expect(catch(:stop) { competitor.perform }).to eq(:started)
-  ensure
-    worker&.kill&.join
-  end
-
   it 'acquires Proton mappings through the default port source during a complete job iteration' do
     %w[proton opnsense qbit].each { |name| Source.create(name: name).seed_tables }
     helpers = Service::Helpers.new
     config = helpers.env_variables.merge(opnsense_skip: 'true', qbit_skip: 'true')
     allow(helpers).to receive_messages(env_variables: config, logger_instance: logger)
     allow(Service::Helpers).to receive(:new).and_return(helpers)
-    status = instance_double(Process::Status, success?: true)
+    status = instance_double(Process::Status, success?: true, exitstatus: 0)
     %w[udp tcp].each do |protocol|
       allow(Open3).to receive(:capture3)
-        .with('timeout', [config[:loop_freq] - 5, 5].max.to_s,
+        .with('timeout', '5',
               'natpmpc', '-a', '1', '0', protocol, '60', '-g', config[:proton_gateway])
         .and_return(["Mapped public port 23456 protocol #{protocol.upcase}", '', status])
     end
-    allow(job).to receive(:sleep)
 
     job.send(:initialize_dependencies)
     job.send(:run_loop_iteration)
@@ -105,7 +74,6 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     expect(logger).to have_received(:info).with('Proton returned the new forwarded port 23456')
     expect(logger).to have_received(:info).with('OPNsense check skipped')
     expect(logger).to have_received(:info).with('qBit check skipped')
-    expect(job).to have_received(:sleep).with(config[:loop_freq])
   end
 
   it 'rejects invalid forwarded ports' do
@@ -473,15 +441,24 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     job.instance_variable_set(:@opnsense, opnsense)
     job.instance_variable_set(:@opnsense_data, opnsense_source)
 
+    now = 0
+    allow(Framework::Lifecycle).to receive(:clock) { now }
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'error', current_port: 12_345)
 
+    now = 4
+    job.send(:handle_opnsense, 23_456)
+    expect(opnsense).to have_received(:apply_changes).once
+
+    now = 5
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'error', current_port: 12_345)
 
+    now = 10
     job.send(:handle_opnsense, 23_456)
     expect(opnsense).to have_received(:apply_changes).twice
 
+    now = 11
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'synced', current_port: 23_456)
     expect(transition.opnsense_error_at).to be_nil

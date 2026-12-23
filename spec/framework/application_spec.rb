@@ -131,6 +131,24 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(response.headers.keys).not_to include('content-security-policy-report-only', 'x-xss-protection')
   end
 
+  it 'rejects new browser and API mutations at the Rack boundary during shutdown' do
+    stub_const('Framework::Lifecycle::INSTANCE', Framework::Lifecycle.new)
+    stub_const('Framework::Events::INSTANCE', Framework::Events.new)
+    Dir.mktmpdir do |dir|
+      client = Rack::MockRequest.new(described_class.build(session_secret_path: File.join(dir, 'session_secret.txt')))
+      token = ApiKey.issue('operator', scope: 'wireguard').token
+      Framework::Lifecycle::INSTANCE.shutdown
+
+      expect(ApiKey).not_to receive(:authenticate)
+      expect(Service::ProtonWireguardRotation).not_to receive(:new)
+      response = client.post('/api/tools/wireguard-import', bearer_auth(token))
+      expect(response.status).to eq(503)
+      expect(response.headers['cache-control']).to eq('private, no-store')
+      expect(client.post('/settings/loop_freq').status).to eq(503)
+      expect(client.get('/auth/openid_connect/callback').status).to eq(503)
+    end
+  end
+
   around do |example|
     keys = %w[
       WEB_AUTH_ENABLED BASIC_AUTH_ENABLED BASIC_AUTH_USER BASIC_AUTH_PASS
@@ -1021,7 +1039,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(request.get('/api/stats').status).to eq(401)
     expect(request.get('/api/stats', bearer_auth(issued_key.token)).status).to eq(200)
     expect(request.get('/api/health').status).to eq(401)
-    expect(request.get('/api/health', bearer_auth(issued_key.token)).status).to eq(200)
+    expect(request.get('/api/health', bearer_auth(issued_key.token)).status).to eq(503)
 
     ENV['WEB_AUTH_ENABLED'] = 'false'
     request = Rack::MockRequest.new(app)

@@ -18,8 +18,8 @@ module Service
       'opendns' => %w[myip.opendns.com @dns.opendns.com]
     }.transform_values(&:freeze).freeze
 
-    def env_variables
-      Settings.keys.to_h { |key| [key, settings.value(key)] }.merge(
+    def env_variables(keys: Settings.keys)
+      keys.to_h { |key| [key, settings.value(key)] }.merge(
         script_version: app_version,
         commit_sha: commit_sha,
         web_auth_enabled: ENV['WEB_AUTH_ENABLED'] || 'true'
@@ -45,6 +45,14 @@ module Service
 
     def bind_integration!(address, config)
       settings.bind_integration!(address, config)
+    end
+
+    def integration_revision(address)
+      settings.integration_revision(address)
+    end
+
+    def integration_connection(address, expected_revision:)
+      settings.integration_connection(address, expected_revision:).first
     end
 
     def format_ui_mode(ui_mode)

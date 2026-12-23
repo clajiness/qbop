@@ -1,6 +1,7 @@
 require 'rack/protection/path_traversal'
 require_relative 'authentication_config'
 require_relative 'cache_policy'
+require_relative 'lifecycle'
 require_relative 'security_headers'
 
 module Framework
@@ -11,13 +12,31 @@ module Framework
       web = web_app(session_secret, auth_config)
       api = CachePolicy.new(API)
 
-      router = lambda do |env|
+      SecurityHeaders.new(router(web, api), auth_config: auth_config)
+    end
+
+    def self.router(web, api)
+      lambda do |env|
         path = env.fetch('PATH_INFO', '')
         app = path == '/api' || path.start_with?('/api/') ? api : web
-        app.call(env)
+        if Lifecycle::INSTANCE.stopping?
+          shutdown_response(app == api)
+        else
+          app.call(env)
+        end
       end
-      SecurityHeaders.new(router, auth_config: auth_config)
     end
+    private_class_method :router
+
+    def self.shutdown_response(api)
+      content_type, body = if api
+                             ['application/json', '{"error":"qbop is shutting down"}']
+                           else
+                             ['text/plain', 'qbop is shutting down']
+                           end
+      [503, { 'content-type' => content_type, 'cache-control' => 'private, no-store' }, [body]]
+    end
+    private_class_method :shutdown_response
 
     def self.web_app(session_secret, auth_config)
       Rack::Builder.new do

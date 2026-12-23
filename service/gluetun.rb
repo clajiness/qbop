@@ -7,10 +7,16 @@ module Service
 
     class PortError < IntegrationError; end
 
+    class ConfigurationError < PortError
+      include IntegrationError::InvalidConfiguration
+    end
+
     def initialize(config)
       @conn = faraday_conn(config)
     rescue PortError
       raise
+    rescue IntegrationError::InvalidConfiguration => e
+      raise ConfigurationError.safe(IntegrationError.describe(e)), cause: nil
     rescue IntegrationError => e
       raise PortError.safe(IntegrationError.describe(e)), cause: nil
     rescue StandardError => e
@@ -62,7 +68,7 @@ module Service
       return if user_blank && password_blank
 
       if user_blank || password_blank
-        raise PortError.safe('GLUETUN_USER and GLUETUN_PASS must both be configured for Basic authentication')
+        raise ConfigurationError.safe('GLUETUN_USER and GLUETUN_PASS must both be configured for Basic authentication')
       end
 
       validate_credential(user, 'GLUETUN_USER')
@@ -77,7 +83,7 @@ module Service
     def validate_credential(value, setting)
       return if value.is_a?(String) && value.valid_encoding? && !value.match?(/[[:cntrl:]]/)
 
-      raise PortError.safe("#{setting} must be a string without control characters")
+      raise ConfigurationError.safe("#{setting} must be a string without control characters")
     end
 
     def single_port_list?(ports, port)

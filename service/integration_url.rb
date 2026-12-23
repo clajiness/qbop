@@ -4,7 +4,7 @@ require_relative 'integration_error'
 module Service
   # One HTTP(S) base URL contract for configuration, diagnostics and integration requests.
   module IntegrationUrl
-    class InvalidBaseUrl < IntegrationError; end
+    class InvalidBaseUrl < IntegrationError::ConfigurationError; end
 
     HOST_LABEL = /\A[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\z/i
     AUTHORITY = %r{\Ahttps?://([^/?#]+)}i

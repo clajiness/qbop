@@ -47,7 +47,6 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
     end
     allow(Service::Opnsense).to receive(:new).and_return(opnsense)
     allow(Service::Qbit).to receive(:new).and_return(qbit)
-    allow(job).to receive(:sleep)
     job.send(:initialize_dependencies)
     expect(Open3).not_to receive(:capture3)
   end
@@ -104,7 +103,6 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
       expect(opnsense).not_to have_received(:set_alias_value)
       expect(opnsense).not_to have_received(:apply_changes)
       expect(logger).to have_received(:error).with('Gluetun has returned an error:')
-      expect(job).to have_received(:sleep).with(config[:loop_freq])
     end
   end
 
@@ -178,12 +176,12 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
       output = StringIO.new
       config.merge!(invalid_settings)
       allow(Qbop).to receive(:new).and_return(job)
-      allow(SuckerPunch).to receive(:logger).and_return(Logger.new(output))
+      allow(helpers).to receive(:logger_instance).and_return(Logger.new(output))
       expect(job).not_to receive(:run_loop_iteration)
 
       Qbop.__run_perform
 
-      expect(output.string).to include('Service::Gluetun::PortError', diagnostic)
+      expect(output.string).to include('Service::Gluetun::ConfigurationError', diagnostic)
       expect(output.string).not_to include('api-secret', 'user-secret', 'pass-secret', 'url-user', 'url-secret',
                                            'query-secret', 'fragment-secret')
       expect(qbit).not_to have_received(:qbt_app_preferences)

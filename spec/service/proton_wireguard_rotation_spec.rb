@@ -5,6 +5,7 @@ require 'tempfile'
 require 'webmock/rspec'
 
 require_relative '../../service/proton_wireguard_rotation'
+require_relative '../../framework/lifecycle'
 
 RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/BlockLength
   let(:config) do
@@ -624,7 +625,9 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     end.to raise_error(described_class::Error, /rotation failed/)
   end
 
-  it 'restores peer before instance after both records may have changed' do
+  it 'restores both saved records and verifies runtime when shutdown begins during rollback' do
+    stub_const('Framework::Lifecycle::INSTANCE', Framework::Lifecycle.new)
+    stub_const('Framework::Events::INSTANCE', Framework::Events.new)
     opnsense = instance_double(Service::Opnsense)
     stub_pair(opnsense)
     allow(opnsense).to receive(:wireguard_runtime).and_return([], runtime_records)
@@ -634,7 +637,9 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
     expect(opnsense).to receive(:save_wireguard_instance).with(
       instance_uuid, new_instance
     ).ordered.and_raise(Faraday::TimeoutError)
-    expect(opnsense).to receive(:save_wireguard_peer).with(peer_uuid, old_peer).ordered
+    expect(opnsense).to receive(:save_wireguard_peer).with(peer_uuid, old_peer).ordered do
+      Framework::Lifecycle::INSTANCE.shutdown
+    end
     expect(opnsense).to receive(:save_wireguard_instance).with(instance_uuid, old_instance).ordered
     expect(opnsense).to receive(:reconfigure_wireguard).ordered
     expect(opnsense).to receive(:save_wireguard_instance).with(instance_uuid, 'enabled' => '1').ordered
@@ -642,7 +647,8 @@ RSpec.describe Service::ProtonWireguardRotation do # rubocop:disable Metrics/Blo
 
     expect do
       rotation_for(opnsense).rotate(wireguard, instance_uuid: instance_uuid, peer_uuid: peer_uuid)
-    end.to raise_error(described_class::Error, /rotation failed/)
+    end.to raise_error(described_class::Error, /rotation failed.*rollback completed/)
+    expect(Framework::Lifecycle::INSTANCE).to be_stopping
   end
 
   it 'reports the failed operation and verifies rollback after an HTTP denial during apply' do

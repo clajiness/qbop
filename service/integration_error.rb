@@ -8,6 +8,13 @@ module Service
   # Only diagnostics explicitly constructed by qbop may cross the UI/API/log boundary.
   # Transport exceptions can contain URLs, headers, response bodies and nested causes.
   class IntegrationError < StandardError
+    # Client-specific errors keep their hierarchy while identifying configuration problems.
+    module InvalidConfiguration; end
+
+    class ConfigurationError < IntegrationError
+      include InvalidConfiguration
+    end
+
     attr_reader :diagnostic
 
     def initialize(message = nil, diagnostic: nil)

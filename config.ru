@@ -25,7 +25,3 @@ Service::Seed.new
 
 # build the web application with Rodauth for the UI and API keys for the API
 run Framework::Application.build
-
-# start the job(s)
-Qbop.perform_async
-CheckForNewReleases.perform_async

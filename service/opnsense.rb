@@ -10,6 +10,11 @@ module Service
     ALIAS_NAME = /\A(?:[a-z]|(?:[a-z][a-z0-9_]|_[a-z0-9])[a-z0-9_]{0,29})\z/i
 
     class WireguardImportError < IntegrationError; end
+
+    class MissingConfiguration < WireguardImportError
+      include IntegrationError::InvalidConfiguration
+    end
+
     class AliasUpdateError < IntegrationError; end
 
     def initialize(config)
@@ -17,7 +22,7 @@ module Service
                       .transform_values { |value| value.dup.freeze }.freeze
       validate_wireguard_config if @config[:opnsense_interface_addr].to_s.empty?
       @conn = faraday_conn(config)
-    rescue WireguardImportError
+    rescue WireguardImportError, IntegrationError::InvalidConfiguration
       raise
     rescue StandardError => e
       raise IntegrationError.safe("opnsense configuration failed: #{IntegrationError.describe(e)}"), cause: nil
@@ -95,7 +100,7 @@ module Service
       missing = settings.filter_map { |name, value| name if value.to_s.strip.empty? }
       return if missing.empty?
 
-      raise WireguardImportError.safe("missing opnsense configuration: #{missing.join(', ')}")
+      raise MissingConfiguration.safe("missing opnsense configuration: #{missing.join(', ')}")
     end
 
     def wireguard_instance(uuid)

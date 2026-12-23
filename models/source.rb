@@ -1,4 +1,5 @@
 require 'json'
+require_relative '../service/synchronization_configuration'
 
 class Source < Sequel::Model # rubocop:disable Style/Documentation,Metrics/ClassLength
   REPLACEMENT_SAVES = 'replacement_saves'.freeze
@@ -7,18 +8,24 @@ class Source < Sequel::Model # rubocop:disable Style/Documentation,Metrics/Class
   STATS_TARGET = 'stats_target'.freeze
   APPLY_ATTEMPTS = 'apply_attempts'.freeze
   UNSCOPED_APPLY = 'unscoped_pending_apply'.freeze
+  WRITE_LOCK = Mutex.new
+  private_constant :WRITE_LOCK
   private_constant :REPLACEMENT_SAVES, :SAVED_PORT, :ACKNOWLEDGED_PORT, :STATS_TARGET, :APPLY_ATTEMPTS, :UNSCOPED_APPLY
 
   one_to_one :counter
   one_to_one :stat
 
   def transaction
-    db.transaction(savepoint: true) do
-      db.after_rollback(savepoint: true) do
-        # Sequel's cached associations still hold any rolled-back updates.
-        associations.clear
+    # Reserve SQLite's writer before reading, and let sibling synchronization
+    # threads wait on Ruby's mutex without holding a SQLite transaction.
+    WRITE_LOCK.synchronize do
+      db.transaction(mode: :immediate, savepoint: true) do
+        db.after_rollback(savepoint: true) do
+          # Sequel's cached associations still hold any rolled-back updates.
+          associations.clear
+        end
+        yield
       end
-      yield
     end
   end
 
@@ -149,11 +156,16 @@ class Source < Sequel::Model # rubocop:disable Style/Documentation,Metrics/Class
   end
 
   def invalidate_opnsense_acknowledgment
-    db.transaction(mode: :immediate) do
+    transaction do
       associations.delete(:counter)
-      pending = opnsense_pending_applies
-      persist_opnsense_state(pending) if pending.delete(ACKNOWLEDGED_PORT)
+      clear_opnsense_acknowledgment
     end
+    Service::SynchronizationConfiguration.invalidate_opnsense_acknowledgment
+  end
+
+  def clear_opnsense_acknowledgment
+    pending = opnsense_pending_applies
+    persist_opnsense_state(pending) if pending.delete(ACKNOWLEDGED_PORT)
   end
 
   # After a failed initial apply and retry, leave one poll for readback before trying again.

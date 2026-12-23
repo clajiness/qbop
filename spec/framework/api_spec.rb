@@ -13,8 +13,16 @@ require_relative '../../framework/api'
 SpecDatabase.reset!
 
 RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
+  let(:synchronization_health) { Service::SynchronizationHealth.new }
+
   def app
     described_class
+  end
+
+  def record_fresh_checks(port = 12_345, targets: %i[opnsense qbit])
+    synchronization_health.worker = :running
+    synchronization_health.observed(port, at: Framework::Lifecycle.clock)
+    targets.each { |target| synchronization_health.reconciled(target, port) }
   end
 
   def response_json(response)
@@ -52,6 +60,8 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
 
   before do
     SpecDatabase.reset!
+    stub_const('Service::SynchronizationHealth::INSTANCE', synchronization_health)
+    record_fresh_checks
     %w[proton opnsense qbit].each do |name|
       source = Source.create(name: name)
       Stat.create(
@@ -253,7 +263,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     settings = Service::Settings.new
     settings.set(:opnsense_skip, true)
     settings.set(:qbit_skip, true)
-    %w[opnsense qbit].each { |name| Source[name: name].stat.update(last_checked: Time.now - 10_000) }
+    synchronization_health.invalidate(:qbit)
 
     response = api_get('/api/health')
     expect(response.status).to eq(200)
@@ -267,7 +277,9 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
 
   it 'uses normalized configured frequency before synchronization initialization without capturing it' do
     SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     DB[:stats].update(last_checked: Time.now - 20)
+    synchronization_health.observed(12_345, at: Framework::Lifecycle.clock - 20)
     ENV['LOOP_FREQ'] = 'invalid'
     expect(api_get('/api/health').status).to eq(200)
     expect(response_json(api_get('/api/stats'))['stats'].values).to all(include('connected' => true))
@@ -296,6 +308,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
 
   it 'requires the same valid Bearer credential for every API endpoint' do
     SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     missing = api_get('/api/stats', token: nil)
     invalid = api_get('/api/stats', token: "#{ApiKey::TOKEN_PREFIX}#{'0' * 64}")
     basic = api_get('/api/stats', token: @api_token, scheme: 'Basic')
@@ -347,6 +360,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
 
     it 'applies the GET permission to automatic HEAD requests' do
       SpecDatabase.observe_opnsense_status!
+      record_fresh_checks
       read = ApiKey.issue('status').token
       wireguard = ApiKey.issue('operator', scope: 'wireguard').token
       client = Rack::MockRequest.new(app)
@@ -359,6 +373,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
 
   it 'updates last use only after successful authentication' do
     SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     expect(api_get('/api/health', token: nil).status).to eq(401)
     expect(api_get('/api/health', token: "#{ApiKey::TOKEN_PREFIX}#{'0' * 64}").status).to eq(401)
     expect(@api_key.refresh.last_used_at).to be_nil
@@ -401,7 +416,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       'port_source' => 'gluetun', 'health' => include('protonvpn' => 200)
     )
 
-    source.stat.update(last_checked: Time.now - 10_000)
+    synchronization_health.invalidate(:source)
     response = api_get('/api/health')
     expect(response.status).to eq(503)
     expect(response_json(response).dig('health', 'protonvpn')).to eq(503)
@@ -490,25 +505,51 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
 
   it 'returns healthy status when all services checked in recently' do
     SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     response = api_get('/api/health')
 
     expect(response.status).to eq(200)
     expect(response_json(response)['health'].values).to all(eq(200))
   end
 
-  it 'returns unhealthy status when any service is stale' do
-    DB[:stats].where(source_id: Source[name: 'qbit'].id).update(last_checked: Time.now - 10_000)
+  it 'returns 503 for a stopped worker even when the persisted check timestamps are fresh' do
+    synchronization_health.worker = :stopped
+
+    response = api_get('/api/health')
+    expect(response.status).to eq(503)
+    expect(response_json(response)).to include('worker' => 'stopped')
+    expect(response_json(response)['health'].values).to all(eq(503))
+  end
+
+  it 'expires the Proton lease independently of wall time and a long configured frequency' do
+    ENV['LOOP_FREQ'] = '600'
+    now = Framework::Lifecycle.clock
+    allow(Framework::Lifecycle).to receive(:clock).and_return(now + 61)
+
+    response = api_get('/api/health')
+    expect(response.status).to eq(503)
+    expect(response_json(response)).to include('worker' => 'running')
+    expect(response_json(response).dig('health', 'protonvpn')).to eq(503)
+  end
+
+  it 'returns unhealthy status when a target check expires while the source stays fresh' do
+    SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
+    now = Framework::Lifecycle.clock + 136
+    allow(Framework::Lifecycle).to receive(:clock).and_return(now)
+    record_fresh_checks(targets: [:opnsense])
 
     response = api_get('/api/health')
 
     expect(response.status).to eq(503)
-    expect(response_json(response).dig('health', 'qbit')).to eq(503)
+    expect(response_json(response)['health']).to eq('protonvpn' => 200, 'opnsense' => 200, 'qbit' => 503)
   end
 
   it 'ignores skipped services for health status' do
     SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     ENV['QBIT_SKIP'] = 'true'
-    DB[:stats].where(source_id: Source[name: 'qbit'].id).update(last_checked: Time.now - 10_000)
+    synchronization_health.invalidate(:qbit)
 
     response = api_get('/api/health')
 

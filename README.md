@@ -68,7 +68,7 @@ The [Compose sample](docker-compose/docker-compose.yml) uses the [published imag
 
 ### Updating qbop
 
-Back up your Compose file and data volume. Update any pinned release tag when moving to a new release, or select the updated digest if you pin by digest.
+Back up your Compose file and data volume. Update any pinned release tag when moving to a new release, or select the updated digest if you pin by digest. Add `stop_grace_period: 16m` to existing Compose files before recreating the service. For a plain Docker deployment, set the container stop timeout to 960 seconds. Schedule the first replacement outside a WireGuard import because the outgoing process still uses its previous shutdown behavior.
 
 ```bash
 docker compose pull qbop
@@ -178,7 +178,7 @@ Settings validates booleans, integer ranges, and nonblank credentials without co
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `UI_MODE` | `dark` | Web UI mode: `dark` or `light`. |
-| `LOOP_FREQ` | `45` | Seconds between job loops. Must be a positive integer; the default is recommended by ProtonVPN. |
+| `LOOP_FREQ` | `45` | Target seconds between poll starts. Accepts positive integers. Proton caps the interval at 45 seconds to renew its 60-second lease. |
 | `REQUIRED_ATTEMPTS` | `3` | Number of loops in which a downstream port differs from the selected source's forwarded port before updating that integration. Range: 1–10; shared by both sources. |
 | `PORT_SOURCE` | `proton` | Forwarded-port source: `proton` or `gluetun`. A present blank ENV value or unsupported source fails startup. |
 
@@ -453,7 +453,7 @@ During an import, qbop:
 5. Re-enables the instance and applies again.
 6. Verifies that the runtime instance and peer use the imported public keys, without requiring a fresh handshake.
 
-qbop checks the original configuration and keys needed for rollback before disabling the instance. If an import fails after changes begin, qbop tries to restore the peer and instance configuration while the instance is disabled. It reapplies the original enabled state, verifies the previous runtime keys, and reports any incomplete rollback. A hard termination or concurrent edit made directly on OPNsense can require manual recovery.
+qbop checks the original configuration and keys needed for rollback before disabling the instance. If an import fails after changes begin, qbop tries to restore the peer and instance configuration while the instance is disabled. It reapplies the original enabled state, verifies the previous runtime keys, and reports any incomplete rollback. The rollback snapshot lives in request memory. If Puma forces shutdown, the process is killed, or several slow OPNsense calls exhaust the grace period, the instance may be disabled or the saved and runtime configurations may differ. Keep an OPNsense configuration backup before rotating. Use it to check or restore the instance, peer, enabled state, and runtime if an import or rollback is interrupted. Concurrent edits on OPNsense can also require manual recovery.
 
 ## API
 
@@ -463,7 +463,7 @@ The deprecated `GET /api/tools/pubkey` endpoint has been removed. Update clients
 
 `/api/stats` and `/api/health` return the running `port_source`. If the configured source or integration skip flags differ, they also return `configured_port_source` and `restart_required: true`. Other pending settings, such as `LOOP_FREQ` or credentials, are outside that check. The legacy `protonvpn` and `records.longest_time_on_same_port.proton` fields represent the running source. History entries identify their own source.
 
-`/api/health` returns `503` if an enabled service lacks a successful check within the last three loop intervals. Skipped integrations are excluded. Recent checks can still count as healthy briefly after job initialization fails.
+`/api/health` adds a `worker` field with `starting`, `running`, `retrying`, `configuration_error`, or `stopped`. It returns `503` until the current process has a fresh forwarded-port observation and each enabled target has reconciled that port. A successful target check stays fresh for three effective polling intervals. Proton source freshness also expires at the 60-second lease boundary. Skipped integrations report `"skipped"`. During shutdown, queued requests receive a `503` shutdown response. `/api/stats` continues to expose persisted check times for diagnostics.
 
 The browser About page shows configured values. `/api/about` retains its legacy environment-derived fields. Both mask integration credentials as `***`, including `qbit_user` even when blank or unset. Settings and both About responses hide embedded URL credentials and show `[invalid URL]` for malformed addresses or URLs with queries or fragments. Common reverse-proxy paths remain visible. Other paths appear as `/[redacted]` because they can contain tokens.
 
@@ -503,17 +503,21 @@ Stats and history show downstream synchronization status for OPNsense and qBitto
 | `error` | The most recent synchronization write failed; check the logs for the detailed reason. |
 | `skipped` | The integration was skipped. |
 
-The status panel shows the last observed saved OPNsense alias port and the current apply status after a successful read for the configured destination and alias. Until the configured target has a usable observation, the status panel shows unknown values and API stats use the startup values, including `current_port: 0`. Health reports 503 for an enabled target without a usable observation. After a successful read, the panel can still show `pending` during port-source outages. The running firewall port is unknown. History keeps the recorded result for each transition. The OPNsense API history fields `status` and `synced_at` retain their existing format. In API stats, `opnsense.current_port` reports the saved alias until the selected target has an acknowledged configuration update. Afterward it reports the tracked configuration port and can lag a later saved change while its apply is pending.
+The status panel shows the last observed saved OPNsense alias port and the current apply status after a successful read for the configured destination and alias. Until the configured target has a usable observation, the status panel shows unknown values and API stats use the startup values, including `current_port: 0`. Health requires a fresh acknowledged apply or an exact saved-alias match to the existing acknowledgment for the current forwarded port. After a successful read, the panel can still show `pending` during port-source outages. The running firewall port is unknown. History keeps the recorded result for each transition. The OPNsense API history fields `status` and `synced_at` retain their existing format. In API stats, `opnsense.current_port` reports the saved alias until the selected target has an acknowledged configuration update. Afterward it reports the tracked configuration port and can lag a later saved change while its apply is pending.
 
 The OPNsense longest-port record is a historical maximum across all destinations and aliases. The browser shows it in the longest-time section, and the API exposes the same record in seconds as `records.longest_time_on_same_port.opnsense`.
 
 #### OPNsense recovery
 
-qbop records one reconfigure acknowledgment for the selected destination and alias after a fresh read returns exactly the intended saved port. This record avoids redundant reloads across polls and restarts. Changing the target, observing a different saved port, or initiating a reload invalidates it. A matching saved alias requires an apply when there is pending work or no acknowledgment for that port. The first poll of a matching alias after an upgrade may reload the firewall once. During repeated apply failures, qbop leaves a read-only poll between further retries for the same port.
+qbop records one reconfigure acknowledgment for the selected destination and alias after a fresh read returns exactly the intended saved port. This record avoids redundant reloads across polls and restarts. Changing the target, observing a different saved port, or initiating a reload invalidates it. A read still records drift if its forwarded-port observation was superseded while the read was in flight. A matching saved alias requires an apply when there is pending work or no acknowledgment for that port. The first poll of a matching alias after an upgrade may reload the firewall once. If an acknowledged apply passes exact saved-port readback but its SQLite update fails, qbop retries the local update on a subsequent matching read. A target change or WireGuard mutation invalidates that in-memory result. After a failed apply, qbop waits at least five seconds before retrying the same alias and port in that process. During repeated failures it also leaves a read-only poll between further retries.
 
 Reconfigure reloads the whole firewall. Its response and the saved alias readback cannot establish which configuration the running firewall loaded. A delayed write can still take effect after an acknowledgment, and changes between reads can go unseen. Each unacknowledged save leaves a recovery marker for its port and alias. Acknowledgment completes local work for the participating transitions while retaining the marker. History retention removes expired transition references, including for inactive destinations.
 
+Committed save and apply intent survives process termination and is available on restart. Observed drift immediately clears readiness. If SQLite cannot commit the acknowledgment invalidation, qbop buffers the observation in memory and retries the local write before accepting another alias read. Forced termination can lose that buffered observation. If the next read after restart matches an older committed acknowledgment, qbop can reuse it. The running firewall configuration remains unknown.
+
 On upgrade, pending work without a recorded destination is archived with its transition references before selecting a target. The original history keeps its recorded outcome. qbop opens new work for the currently configured target through the usual destination checks.
+
+When OPNsense configuration capture fails at startup, history records the port and shows OPNsense as `skipped`. If qbop later resolves the destination from the same startup settings revision, it can associate the current transition with the confirmed alias. Earlier transitions that were never reconciled keep their recorded status.
 
 ### Live web updates
 
@@ -596,7 +600,11 @@ Run one Puma process with SuckerPunch because live events and synchronization st
 
 Duplicate pending events coalesce, and publishers never write to browser sockets. Healthy SSE connections stay open, with a heartbeat every 15 seconds. Disconnects release subscriptions.
 
-Puma shutdown waits at most five seconds for requests before terminating them.
+Puma starts the jobs after boot. Transient initialization failures retry after five seconds. Invalid source configuration leaves the web app available and synchronization unhealthy until you correct the configuration and restart. Gluetun uses the configured interval. Proton renews independently of downstream HTTP work and retries a failed renewal within the poll schedule with a five-second retry interval or the configured interval if shorter. Each NAT-PMP command has a five-second timeout. Downstream checks run serially and require a current forwarded-port observation to start a mutation. Enabled clients initialize in the downstream checks and retry transient constructor failures after at least five seconds. Disabled clients are skipped. A downstream worker exit clears target readiness until fresh checks succeed. Poll and retry deadlines use a monotonic clock.
+
+On stop or hot restart, Puma closes SSE subscriptions and qbop declines new requests and background operations. Sleeping jobs wake immediately. An alias save or apply already in progress can finish its reconciliation. If its outcome is uncertain, the stored intent is available on restart.
+
+The background drain allows 90 seconds, covering a normal full alias lookup, read, save, apply and readback at the integration timeouts. Puma allows 15 minutes for HTTP requests, including WireGuard rotation and rollback, before forcing shutdown. The HTTP and background waits run concurrently. Compose allows 16 minutes, leaving time for Puma to finish draining and exit. Idle shutdown normally finishes as soon as the jobs and connections close. Several WireGuard reconfigures can exceed the HTTP budget because each call can wait up to five minutes. Keep the bundled boot and shutdown hooks when customizing Puma.
 
 ## License
 

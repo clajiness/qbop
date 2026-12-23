@@ -31,7 +31,7 @@ module Service
     def self.connection(address, setting:, timeout:, verify: nil, allow_userinfo: false)
       base = IntegrationUrl.parse(address, setting:, allow_userinfo:)
       if base.scheme == 'https' && verify == false
-        raise IntegrationError.safe("#{setting} requires TLS verification for HTTPS")
+        raise IntegrationError::ConfigurationError.safe("#{setting} requires TLS verification for HTTPS")
       end
 
       base.user = nil

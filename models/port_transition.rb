@@ -106,8 +106,14 @@ class PortTransition < Sequel::Model # rubocop:disable Style/Documentation,Metri
     transitions.order(Sequel.desc(:id)).first
   end
 
-  def self.identify_opnsense_target(port, source_name, pending_target, target)
-    latest_for_port(port, source_name, target: pending_target)&.update(opnsense_target: target)
+  def self.identify_opnsense_target(port, source_name, pending_target, target, startup_scope: nil)
+    # A delayed capture can only claim history marked with its proven startup revision.
+    transition = latest_for_port(port, source_name, target: [pending_target, startup_scope].compact)
+    return unless transition
+
+    values = { opnsense_target: target }
+    values[:opnsense_skipped] = false if transition.opnsense_target == startup_scope
+    transition.update(values)
   end
 
   def self.normalize_previous_port(port)

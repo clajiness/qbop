@@ -1,13 +1,16 @@
 require_relative 'integration_destinations'
+require_relative 'synchronization_health'
 
 module Service
   # The Rack app and synchronizer share a process. Coordinate activation with in-flight checks.
   module IntegrationSynchronization
     class Busy < IntegrationError; end
+    class ConfigurationChanged < IntegrationError; end
 
     OPNSENSE = :opnsense_interface_addr
     Snapshot = Struct.new(:revision, :stale)
-    private_constant :Snapshot
+    HEALTH_CHECK = { OPNSENSE => :opnsense, qbit_addr: :qbit, gluetun_addr: :source }.freeze
+    private_constant :Snapshot, :HEALTH_CHECK
 
     @configuration_lock = Mutex.new
     @locks = IntegrationDestinations::CREDENTIALS.transform_values { Mutex.new }.freeze
@@ -32,7 +35,7 @@ module Service
         @configuration_lock.synchronize do
           snapshot = @running[address]
           result, changed = yield snapshot&.revision
-          snapshot.stale = true if snapshot && changed
+          invalidate(address, snapshot) if snapshot && changed
           result
         end
       end
@@ -43,6 +46,11 @@ module Service
         check_running!(snapshots, source, address)
         yield
       end
+    end
+
+    # Called with the integration lock held after a delayed startup capture.
+    def self.refresh_revision(address, snapshots, config)
+      @configuration_lock.synchronize { snapshots.fetch(address).revision = revision(address, config) }
     end
 
     # WireGuard can hold OPNsense for several requests. Other callers can retry
@@ -66,8 +74,14 @@ module Service
       return unless stale
 
       label = IntegrationDestinations::LABELS.fetch(stale)
-      raise IntegrationError.safe("#{label} configuration changed. Restart qbop to resume synchronization.")
+      raise ConfigurationChanged.safe("#{label} configuration changed. Restart qbop to resume synchronization.")
     end
+
+    def self.invalidate(address, snapshot)
+      snapshot.stale = true
+      SynchronizationHealth::INSTANCE.invalidate(HEALTH_CHECK.fetch(address))
+    end
+    private_class_method :invalidate
 
     def self.revision(address, config)
       destination = IntegrationDestinations.identity(address, config[address])

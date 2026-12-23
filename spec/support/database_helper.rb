@@ -28,6 +28,17 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
     Service::SynchronizationConfiguration.reset if defined?(Service::SynchronizationConfiguration)
   end
 
+  def self.with_file_database(path)
+    database = Sequel.sqlite(path)
+    Sequel.extension :migration
+    Sequel::Migrator.run(database, File.expand_path('../../db/migrate', __dir__))
+    set_datasets(database)
+    yield database
+  ensure
+    set_datasets(@database)
+    database&.disconnect
+  end
+
   def self.observe_opnsense_status!
     settings = Service::Settings.new
     settings.set(:opnsense_interface_addr, 'https://status.test') unless settings.value(:opnsense_interface_addr)
@@ -168,7 +179,7 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
     MODEL_FILES.each { |model| require_relative "../../models/#{model}" }
   end
 
-  def self.set_datasets # rubocop:disable Metrics/MethodLength
+  def self.set_datasets(database = DB) # rubocop:disable Metrics/MethodLength
     {
       Counter => :counters,
       ApiKey => :api_keys,
@@ -178,7 +189,10 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
       Setting => :settings,
       Stat => :stats
     }.each do |model, table|
-      model.set_dataset(DB[table])
+      model.set_dataset(database[table])
+      # Sequel caches the associated dataset in the reflection, which would
+      # otherwise leave the file-backed tests reading from the in-memory DB.
+      model.association_reflections.each_value { |reflection| reflection[:cache]&.clear }
     end
   end
 end

@@ -18,6 +18,8 @@ RSpec.describe 'OPNsense pending apply persistence' do
     %w[proton gluetun opnsense qbit].each do |name|
       Source.create(name: name).tap(&:seed_tables).set_current_port(12_345)
     end
+    @clock = 0
+    allow(Framework::Lifecycle).to receive(:clock) { @clock }
     @alias_port = 12_345
     @running_port = @alias_port
     @apply_statuses = [500, 500, 200]
@@ -52,6 +54,7 @@ RSpec.describe 'OPNsense pending apply persistence' do
   # rubocop:enable Metrics/AbcSize
 
   def check(job)
+    @clock += 45
     job.send(:synchronize_port, job.send(:handle_port_forwarding))
   end
 
@@ -941,7 +944,7 @@ RSpec.describe 'OPNsense pending apply persistence' do
     end
   end
 
-  it 'reapplies after a local completion failure without committing partial success' do
+  it 'retries local completion after acknowledgment without replaying the firewall apply' do
     @apply_statuses = [200, 200]
     job = new_job('proton')
     data = job.instance_variable_get(:@opnsense_data)
@@ -961,9 +964,172 @@ RSpec.describe 'OPNsense pending apply persistence' do
     check(job)
 
     expect(opnsense).to have_received(:set_alias_value).once
-    expect(@applied_ports).to eq([23_456, 23_456])
+    expect(@applied_ports).to eq([23_456])
     expect(target.get_current_port).to eq(23_456)
     expect(target.pending_apply_port).to be_nil
+    expect(target.opnsense_acknowledged_port).to eq(23_456)
+  end
+
+  [true, false].each do |local_failure|
+    it "records superseded drift with a #{local_failure ? 'pending local' : 'persisted'} acknowledgment" do
+      @alias_port = 23_456
+      @apply_statuses = [200, 200]
+      job = new_job('proton')
+      queue = Queue.new
+      job.instance_variable_set(:@proton_observations, queue)
+      data = job.instance_variable_get(:@opnsense_data)
+      allow(data).to receive(:complete_opnsense_apply).and_raise(Sequel::DatabaseError) if local_failure
+
+      reconcile_proton_observation(job, queue)
+      expected_pending = local_failure ? 23_456 : nil
+      expect(target.pending_apply_port).to eq(expected_pending)
+      expect(target.opnsense_acknowledged_port).to eq(local_failure ? nil : 23_456)
+      expect(@applied_ports).to eq([23_456])
+
+      allow(opnsense).to receive(:get_alias_value) do
+        job.send(:offer_proton_port, 45_678, @clock)
+        34_567
+      end
+      reconcile_proton_observation(job, queue)
+      expect(@applied_ports).to eq([23_456])
+      expect(opnsense).not_to have_received(:set_alias_value)
+      expect(target.pending_apply_port).to eq(expected_pending)
+      expect(target.opnsense_saved_port).to eq(34_567)
+      expect(target.opnsense_acknowledged_port).to be_nil
+
+      allow(data).to receive(:complete_opnsense_apply).and_call_original
+      allow(opnsense).to receive(:get_alias_value).and_return(23_456)
+      reconcile_proton_observation(job, queue)
+      expect(@applied_ports).to eq([23_456, 23_456])
+      expect(opnsense).not_to have_received(:set_alias_value)
+      expect(target.pending_apply_port).to be_nil
+      expect(target.opnsense_acknowledged_port).to eq(23_456)
+    end
+
+    it "invalidates a #{local_failure ? 'pending local' : 'persisted'} acknowledgment on superseded UUID change" do
+      @alias_port = 23_456
+      @apply_statuses = [200, 200]
+      job = new_job('proton')
+      queue = Queue.new
+      job.instance_variable_set(:@proton_observations, queue)
+      data = job.instance_variable_get(:@opnsense_data)
+      allow(data).to receive(:complete_opnsense_apply).and_raise(Sequel::DatabaseError) if local_failure
+      reconcile_proton_observation(job, queue)
+      original_target = target.counter.opnsense_target
+      pending = [target.pending_apply_port, target.pending_apply_transition_ids]
+      expect(target.opnsense_acknowledged_port).to eq(local_failure ? nil : 23_456)
+
+      allow(opnsense).to receive(:get_alias_uuid) do
+        job.send(:offer_proton_port, 45_678, @clock)
+        'replacement-uuid'
+      end
+      error = Service::IntegrationError.safe('Fixture read failed')
+      allow(opnsense).to receive(:get_alias_value).with('replacement-uuid', exact_port: true).and_raise(error)
+      reconcile_proton_observation(job, queue)
+
+      expect(target.counter.opnsense_target).to eq(original_target)
+      expect([target.pending_apply_port, target.pending_apply_transition_ids]).to eq(pending)
+      expect(target.opnsense_acknowledged_port).to be_nil
+      expect(@applied_ports).to eq([23_456])
+
+      allow(data).to receive(:complete_opnsense_apply).and_call_original
+      allow(opnsense).to receive(:get_alias_uuid).and_return('alias-uuid')
+      reconcile_proton_observation(job, queue)
+      expect(@applied_ports).to eq([23_456, 23_456])
+      expect(opnsense).not_to have_received(:set_alias_value)
+      expect(target.opnsense_acknowledged_port).to eq(23_456)
+    end
+  end
+
+  it 'invalidates readiness before SQLite can persist drift and flushes it before another read' do
+    Dir.mktmpdir do |dir|
+      path = File.join(dir, 'drift.sqlite3')
+      SpecDatabase.with_file_database(path) do |database|
+        %w[proton opnsense qbit].each { |name| Source.create(name:).seed_tables }
+        database.synchronize { |connection| connection.busy_timeout(0) }
+        writer = Sequel.sqlite(path)
+        verify_drift_during_contention(writer)
+      ensure
+        writer&.disconnect
+      end
+    end
+  end
+
+  def verify_drift_during_contention(writer) # rubocop:disable Metrics/AbcSize,Metrics/MethodLength
+    health = Service::SynchronizationHealth.new
+    stub_const('Service::SynchronizationHealth::INSTANCE', health)
+    health.worker = :running
+    @alias_port = 23_456
+    @apply_statuses = [200, 200]
+    job = new_job('proton')
+    config = Service::SynchronizationConfiguration.from_config(job.instance_variable_get(:@config))
+    queue = Queue.new
+    job.instance_variable_set(:@proton_observations, queue)
+    reconcile_proton_observation(job, queue)
+    expect(health.status(config).last['opnsense']).to eq(200)
+
+    allow(opnsense).to receive(:get_alias_value).and_return(34_567)
+    writer.transaction(mode: :immediate) do
+      job.send(:offer_proton_port, 23_456, @clock)
+      job.send(:reconcile_proton_port, queue.pop(true))
+      expect(health.status(config).last['opnsense']).to eq(503)
+      expect(target.opnsense_acknowledged_port).to eq(23_456)
+
+      job.send(:offer_proton_port, 23_456, @clock)
+      job.send(:reconcile_proton_port, queue.pop(true))
+      expect(opnsense).to have_received(:get_alias_value).exactly(3).times
+      expect(@applied_ports).to eq([23_456])
+    end
+
+    allow(opnsense).to receive(:get_alias_value) do
+      expect(target.opnsense_acknowledged_port).to be_nil
+      23_456
+    end
+    reconcile_proton_observation(job, queue)
+    expect(@applied_ports).to eq([23_456, 23_456])
+    expect(opnsense).not_to have_received(:set_alias_value)
+    expect(health.status(config).last['opnsense']).to eq(200)
+  end
+
+  def reconcile_proton_observation(job, queue)
+    @clock += 45
+    port = job.send(:handle_port_forwarding)
+    job.send(:offer_proton_port, port, @clock)
+    job.send(:reconcile_proton_port, queue.pop(true))
+  end
+
+  it 'clears its local retry after an error reported after the acknowledgment committed' do
+    @apply_statuses = [200]
+    job = new_job('proton')
+    allow(job).to receive(:complete_opnsense_apply).and_wrap_original do |original, port|
+      original.call(port)
+      raise Sequel::DatabaseError, 'synthetic after-commit failure'
+    end
+
+    check(job)
+    expect(target.opnsense_acknowledged_port).to eq(23_456)
+
+    allow(job).to receive(:complete_opnsense_apply).and_call_original
+    check(job)
+
+    expect(@applied_ports).to eq([23_456])
+    expect(job.instance_variable_get(:@opnsense_completion)).to be_nil
+  end
+
+  it 'requires a new apply if WireGuard invalidates an uncommitted acknowledgment' do
+    @apply_statuses = [200]
+    job = new_job('proton')
+    data = job.instance_variable_get(:@opnsense_data)
+    allow(data).to receive(:complete_opnsense_apply).and_raise(Sequel::DatabaseError)
+    check(job)
+    expect(target.pending_apply_port).to eq(23_456)
+    expect(@applied_ports).to eq([23_456])
+
+    target.invalidate_opnsense_acknowledgment
+    allow(data).to receive(:complete_opnsense_apply).and_call_original
+    check(job)
+
+    expect(@applied_ports).to eq([23_456, 23_456])
     expect(target.opnsense_acknowledged_port).to eq(23_456)
   end
 end

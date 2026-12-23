@@ -7,7 +7,7 @@ module Service
   # Destination records and opaque revisions shared by settings writes and client snapshots.
   module IntegrationDestinations
     class StaleRevision < IntegrationError; end
-    class ConfirmationRequired < IntegrationError; end
+    class ConfirmationRequired < IntegrationError::ConfigurationError; end
     class Disabled < IntegrationError; end
 
     CREDENTIALS = {
@@ -24,7 +24,10 @@ module Service
       gluetun_addr: 'GLUETUN_ADDR', opnsense_interface_addr: 'OPN_INTERFACE_ADDR', qbit_addr: 'QBIT_ADDR'
     }.freeze
     REVISION_KEY = SecureRandom.random_bytes(32).freeze
-    private_constant :REVISION_KEY
+    DESTINATION_DIGEST = /\A[0-9a-f]{64}\z/
+    RECORD_FIELDS = { 'destination' => DESTINATION_DIGEST, 'legacy_address' => DESTINATION_DIGEST,
+                      'revision' => /\A[0-9a-f]{32}\z/ }.freeze
+    private_constant :REVISION_KEY, :DESTINATION_DIGEST, :RECORD_FIELDS
 
     def self.address_key(key)
       CREDENTIALS.keys.find { |address| keys(address).include?(key) }
@@ -41,12 +44,21 @@ module Service
       return {} unless value
 
       # Earlier changeset builds used an unversioned destination digest.
-      return { 'destination' => value } if value.match?(/\A[0-9a-f]{64}\z/)
+      return { 'destination' => value } if DESTINATION_DIGEST.match?(value)
 
-      JSON.parse(value)
-    rescue JSON::ParserError
-      raise IntegrationError.safe('Integration destination record is unreadable'), cause: nil
+      record = JSON.parse(value)
+      return record if valid_record?(record)
+
+      raise IntegrationError::ConfigurationError.safe('Integration destination record is unreadable')
+    rescue JSON::ParserError, TypeError
+      raise IntegrationError::ConfigurationError.safe('Integration destination record is unreadable'), cause: nil
     end
+
+    def self.valid_record?(record)
+      record.is_a?(Hash) && (!record.key?('legacy_address') || record.key?('destination')) &&
+        record.all? { |field, value| RECORD_FIELDS[field]&.match?(value) }
+    end
+    private_class_method :valid_record?
 
     def self.revision(address, values)
       OpenSSL::HMAC.hexdigest('SHA256', REVISION_KEY, Marshal.dump([address, values]))

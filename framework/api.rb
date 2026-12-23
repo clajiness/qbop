@@ -1,5 +1,6 @@
 require_relative '../service/port_source'
 require_relative '../service/synchronization_configuration'
+require_relative '../service/synchronization_health'
 
 require_relative '../service/opnsense'
 require_relative '../service/proton_wireguard'
@@ -251,7 +252,9 @@ module Framework
           'log_lines': ENV['LOG_LINES'],
           'log_reverse': helpers.true?(ENV['LOG_REVERSE']),
           'log_to_stdout': helpers.true?(ENV['LOG_TO_STDOUT']),
-          'port_source': Service::PortSource.name(port_source: settings.value(:port_source)),
+          'port_source': Service::SynchronizationConfiguration.configured_port_source(
+            port_source: settings.value(:port_source)
+          ),
           'gluetun_addr': helpers.redact_url_credentials(settings.value(:gluetun_addr)),
           'gluetun_ssl_verify': settings.value(:gluetun_ssl_verify),
           'proton_gateway': settings.value(:proton_gateway),
@@ -268,27 +271,16 @@ module Framework
 
     route_setting :api_key_scope, 'read'
     get '/health' do
-      helpers = Service::Helpers.new
-      stats = Stat.by_source_name
-
       config = synchronization_configuration
-      port_source = config.port_source
-      @port_stats = stats[port_source]
-      @opn_stats = Service::SynchronizationConfiguration.opnsense_status_source(@synchronization_settings)&.stat
-      @qbit_stats = stats['qbit']
-      service_status = lambda do |source_stats|
-        helpers.connected_to_service?(source_stats&.last_checked, loop_frequency: config.loop_freq) ? 200 : 503
+      worker, health = Service::SynchronizationHealth::INSTANCE.status(config)
+      if health['opnsense'] == 200 &&
+         !Service::SynchronizationConfiguration.opnsense_status_source(@synchronization_settings)
+        health['opnsense'] = 503
       end
-
-      health = {
-        'protonvpn' => service_status.call(@port_stats),
-        'opnsense' => config.opnsense_skip ? 'skipped' : service_status.call(@opn_stats),
-        'qbit' => config.qbit_skip ? 'skipped' : service_status.call(@qbit_stats)
-      }
-
       status health.value?(503) ? 503 : 200
 
-      { 'port_source' => port_source, 'health' => health }.merge(synchronization_pending_metadata)
+      { 'port_source' => config.port_source, 'worker' => worker.to_s, 'health' => health }
+        .merge(synchronization_pending_metadata)
     end
 
     route_setting :api_key_scope, 'read'

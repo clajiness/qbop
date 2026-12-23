@@ -70,6 +70,8 @@ end
 RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLength
   include_context 'encrypted settings'
 
+  let(:worker_health) { Service::SynchronizationHealth.new }
+
   around do |example|
     names = %w[WEB_AUTH_ENABLED LOCAL_LOGIN_ENABLED OIDC_ENABLED OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET
                OIDC_PUBLIC_URL OIDC_AUTO_REDIRECT]
@@ -82,6 +84,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
   before do
     SpecDatabase.reset!
+    stub_const('Service::SynchronizationHealth::INSTANCE', worker_health)
     Framework::Authentication.rodauth.create_account(login: 'admin@example.com',
                                                      password: 'correct horse battery staple')
     @app = Framework::Application.build(session_secret_path: File.join(File.dirname(key_path), 'session_secret.txt'))
@@ -474,15 +477,15 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       example.run
     end
 
-    it 'keeps the job and Settings available for recovery' do # rubocop:disable Metrics/BlockLength
+    it 'pauses synchronization and keeps Settings available for recovery' do # rubocop:disable Metrics/BlockLength
       probe = stub_request(:get, 'https://gluetun.test/control/v1/portforward')
               .with(headers: { 'X-API-Key' => 'gluetun-fixture-key' }).to_return(body: '{"port":51820}')
       log = StringIO.new
       allow_any_instance_of(Service::Helpers).to receive(:logger_instance).and_return(Logger.new(log))
       Service::Seed.new
       job = Qbop.allocate
-      allow(job).to receive(:sleep).and_throw(:loop_complete, true)
-      expect(catch(:loop_complete) { job.perform }).to be(true)
+      job.perform
+      expect(JSON.parse(status_api_get('/api/health').body)['worker']).to eq('configuration_error')
       expect(log.string).to include('GLUETUN_ADDR needs destination confirmation in Settings.')
       expect(log.string).not_to include('gluetun-fixture-key')
       expect(probe).not_to have_been_requested
@@ -520,9 +523,15 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     Service::Seed.new
     allow_any_instance_of(Service::Helpers).to receive(:logger_instance).and_return(Logger.new(StringIO.new))
     Qbop.allocate.tap do |job|
-      allow(job).to receive(:sleep)
+      worker_health.worker = :starting
       job.send(:initialize_dependencies)
+      worker_health.worker = :running
     end
+  end
+
+  def record_recent_sync(port, targets: %i[opnsense qbit])
+    worker_health.observed(port, at: Framework::Lifecycle.clock)
+    targets.each { |target| worker_health.reconciled(target, port) }
   end
 
   def status_api_get(path)
@@ -637,6 +646,8 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         expect(Source[name: 'opnsense'].pending_apply_transition_ids).to eq([history.id])
 
         stub_request(:get, 'http://gluetun:8000/v1/portforward').to_return(body: '{"port":56789}')
+        now = 100
+        allow(Framework::Lifecycle).to receive(:clock) { now }
         restarted.send(:run_loop_iteration)
         expect(@client.get('/partials/status').body).to include('saved alias port: 56789', 'apply: pending')
         stats = JSON.parse(status_api_get('/api/stats').body)
@@ -644,6 +655,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
           'current_port' => 56_789, 'last_changed' => nil, 'connected' => true
         )
         expect_historical_opnsense_record
+        now += 45
         restarted.send(:run_loop_iteration)
         expect(@client.get('/partials/status').body).to include('saved alias port: 56789', 'apply: acknowledged')
         expect_historical_opnsense_record
@@ -841,10 +853,10 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         expect(response.body).not_to include('Saved synchronization settings require a restart')
       end
       health = status_api_get('/api/health')
-      expect(health.status).to eq(connected ? 200 : 503)
+      expect(health.status).to eq(503)
       expect(JSON.parse(health.body)).to eq(
-        'port_source' => 'proton',
-        'health' => %w[protonvpn opnsense qbit].to_h { |source| [source, connected ? 200 : 503] }
+        'port_source' => 'proton', 'worker' => 'running',
+        'health' => %w[protonvpn opnsense qbit].to_h { |source| [source, 503] }
       )
       stats = status_api_get('/api/stats')
       expect(stats.status).to eq(200)
@@ -852,6 +864,26 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       expect(body['stats'].values.map { |source| source.fetch('connected') }).to eq([connected] * 3)
       expect(body).not_to have_key('configured_port_source')
       expect(body).not_to have_key('restart_required')
+    end
+
+    it 'uses the captured polling interval for live health until restart' do
+      settings.set(:opnsense_skip, true)
+      settings.set(:qbit_skip, true)
+      now = 100
+      allow(Framework::Lifecycle).to receive(:clock) { now }
+      start_synchronization
+      record_recent_sync(12_345)
+      now += 20
+
+      expect_settings_redirect(save(:loop_freq, '1'))
+      expect(status_api_get('/api/health').status).to eq(200)
+
+      start_synchronization
+      expect(status_api_get('/api/health').status).to eq(503)
+      record_recent_sync(12_345)
+      expect(status_api_get('/api/health').status).to eq(200)
+      now += 4
+      expect(status_api_get('/api/health').status).to eq(503)
     end
 
     [
@@ -964,6 +996,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         Source[name: initial].stat.update(current_port: 12_345)
         DB[:stats].update(last_checked: Time.now)
         SpecDatabase.observe_opnsense_status!
+        record_recent_sync(12_345)
         expect(Source[name: target]).to be_nil
         Source.create(name: target).seed_tables if target_has_statistics
         expect(Qbop).not_to receive(:perform_async)
@@ -992,6 +1025,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         Source[name: target].stat.update(current_port: 51_820)
         DB[:stats].update(last_checked: Time.now)
         SpecDatabase.observe_opnsense_status!
+        record_recent_sync(51_820)
         response = @client.get('/')
         expect(response.status).to eq(200)
         expect(response.body).to include('current port: 51820')
@@ -999,12 +1033,12 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         health = status_api_get('/api/health')
         expect(health.status).to eq(200)
         expect(JSON.parse(health.body)).to include('port_source' => target)
-        expect(JSON.parse(health.body).keys).to contain_exactly('port_source', 'health')
+        expect(JSON.parse(health.body).keys).to contain_exactly('port_source', 'health', 'worker')
       end
     end
   end
 
-  { opnsense_skip: %w[OPN_SKIP opnsense], qbit_skip: %w[QBIT_SKIP qbit] }.each do |key, (label, source)|
+  { opnsense_skip: %w[OPN_SKIP opnsense], qbit_skip: %w[QBIT_SKIP qbit] }.each do |key, (label, source)| # rubocop:disable Metrics/BlockLength
     [false, true].each do |initial|
       it "keeps startup #{label}=#{initial} in status and health until restart" do
         settings.set(key, initial)
@@ -1012,6 +1046,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         DB[:stats].update(last_checked: Time.now)
         SpecDatabase.observe_opnsense_status!
         Source[name: source].stat.update(last_checked: Time.now - 10_000)
+        record_recent_sync(12_345, targets: %i[opnsense qbit] - [source.to_sym])
 
         expect_settings_redirect(save(key, (!initial).to_s))
 
@@ -1026,6 +1061,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
         start_synchronization
         SpecDatabase.observe_opnsense_status!
+        record_recent_sync(12_345, targets: %i[opnsense qbit] - [source.to_sym])
         health = status_api_get('/api/health')
         expect(health.status).to eq(initial ? 503 : 200)
         expect(JSON.parse(health.body).dig('health', source)).to eq(initial ? 503 : 'skipped')

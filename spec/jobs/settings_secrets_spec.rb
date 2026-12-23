@@ -23,7 +23,6 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
     settings.set(:qbit_skip, true)
     Service::Seed.new
     allow_any_instance_of(Service::Helpers).to receive(:logger_instance).and_return(logger)
-    allow(job).to receive(:sleep)
   end
 
   %i[missing_key corrupt_key tampered_ciphertext].each do |failure|
@@ -39,12 +38,11 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
       # On a cold start the same unreadable row must not prevent the web process from being seeded.
       Service::Seed.new
       allow(Qbop).to receive(:new).and_return(job)
-      allow(SuckerPunch).to receive(:logger).and_return(logger)
       expect(job).not_to receive(:run_loop_iteration)
 
       Qbop.__run_perform
 
-      expect(output.string).to include('Sucker Punch job error', 'Service::SettingsEncryptionKey::ConfigurationError')
+      expect(output.string).to include('startup configuration error', 'Service::SettingsEncryptionKey::ConfigurationError')
       expect(output.string).not_to include('private-db-api-credential', 'private-key-corrupt', 'private-ciphertext',
                                            ciphertext, key_material, 'enc:v1:')
       expect(Setting[name: 'gluetun_api_key']).not_to be_nil
@@ -54,7 +52,6 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
   it 'keeps a lone encrypted Basic credential out of actual formatted startup failures' do
     settings.set(:gluetun_user, 'private-db-basic-user')
     allow(Qbop).to receive(:new).and_return(job)
-    allow(SuckerPunch).to receive(:logger).and_return(logger)
     expect(job).not_to receive(:run_loop_iteration)
 
     Qbop.__run_perform

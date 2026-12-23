@@ -310,7 +310,9 @@ module Framework
       @log_lines = helpers.validate_log_lines(nil)
       @log_reverse = helpers.true?(settings_service.value(:log_reverse))
       @log_to_stdout = helpers.true?(settings_service.value(:log_to_stdout))
-      @port_source_name = Service::PortSource.name(port_source: settings_service.value(:port_source))
+      @port_source_name = Service::SynchronizationConfiguration.configured_port_source(
+        port_source: settings_service.value(:port_source)
+      )
       @credential_masks = Service::Settings::DIAGNOSTIC_MASKS
       @gluetun_addr = helpers.redact_url_credentials(settings_service.value(:gluetun_addr))
       @gluetun_ssl_verify = settings_service.value(:gluetun_ssl_verify)

@@ -4,10 +4,14 @@ module Service
   # The Proton class provides methods to interact with NAT-PMP (Network Address Translation Port Mapping Protocol)
   # using the `natpmpc` command-line tool.
   class Proton
+    LEASE_SECONDS = 60
+    MAX_POLL_INTERVAL = 45
+    COMMAND_TIMEOUT = 5
+
+    class ConfigurationError < IntegrationError; end
     class MappingError < IntegrationError; end
 
     def initialize(helpers, gateway: helpers.env_variables[:proton_gateway])
-      @helpers = helpers
       @gateway = gateway
     end
 
@@ -20,11 +24,8 @@ module Service
     end
 
     def natpmpc(proton_gateway)
-      loop_freq = @helpers.env_variables[:loop_freq]
-      timeout = (loop_freq - 5) >= 5 ? loop_freq - 5 : 5
-
-      udp = natpmpc_command(timeout, 'udp', proton_gateway)
-      tcp = udp[:status].success? ? natpmpc_command(timeout, 'tcp', proton_gateway) : empty_result
+      udp = natpmpc_command('udp', proton_gateway)
+      tcp = udp[:status].success? ? natpmpc_command('tcp', proton_gateway) : empty_result
 
       { udp: udp, tcp: tcp }
     end
@@ -61,12 +62,17 @@ module Service
       raise MappingError.safe("#{protocol} NAT-PMP command reported an error")
     end
 
-    def natpmpc_command(timeout, protocol, proton_gateway)
+    def natpmpc_command(protocol, proton_gateway)
       stdout, stderr, status = Open3.capture3(
-        'timeout', timeout.to_s, 'natpmpc', '-a', '1', '0', protocol, '60', '-g', proton_gateway.to_s
+        'timeout', COMMAND_TIMEOUT.to_s, 'natpmpc', '-a', '1', '0', protocol,
+        LEASE_SECONDS.to_s, '-g', proton_gateway.to_s
       )
 
+      raise ConfigurationError.safe('natpmpc is unavailable') if [126, 127].include?(status.exitstatus)
+
       { stdout: stdout, stderr: stderr, status: status }
+    rescue Errno::ENOENT, Errno::EACCES
+      raise ConfigurationError.safe('NAT-PMP command could not start; check timeout and natpmpc'), cause: nil
     end
 
     def empty_result

@@ -8,14 +8,14 @@ RSpec.describe Service::PortSource do # rubocop:disable Metrics/BlockLength
   let(:config) { { proton_gateway: '10.7.0.1', loop_freq: 45 } }
   let(:helpers) { instance_double(Service::Helpers, env_variables: config) }
   let(:source) { described_class.build(helpers, config) }
-  let(:success_status) { instance_double(Process::Status, success?: true) }
-  let(:failed_status) { instance_double(Process::Status, success?: false) }
+  let(:success_status) { instance_double(Process::Status, success?: true, exitstatus: 0) }
+  let(:failed_status) { instance_double(Process::Status, success?: false, exitstatus: 1) }
   let(:udp_output) { 'Mapped public port 54321 protocol UDP' }
   let(:tcp_output) { 'Mapped public port 54321 protocol TCP' }
 
-  def stub_mapping(protocol, stdout:, stderr: '', status: success_status, timeout: '40')
+  def stub_mapping(protocol, stdout:, stderr: '', status: success_status)
     allow(Open3).to receive(:capture3)
-      .with('timeout', timeout, 'natpmpc', '-a', '1', '0', protocol, '60', '-g', config[:proton_gateway])
+      .with('timeout', '5', 'natpmpc', '-a', '1', '0', protocol, '60', '-g', config[:proton_gateway])
       .and_return([stdout, stderr, status])
   end
 
@@ -51,15 +51,15 @@ RSpec.describe Service::PortSource do # rubocop:disable Metrics/BlockLength
 
     expect(source.current_port).to eq(54_321)
     expect(Open3).to have_received(:capture3)
-      .with('timeout', '40', 'natpmpc', '-a', '1', '0', 'udp', '60', '-g', '10.7.0.1').ordered
+      .with('timeout', '5', 'natpmpc', '-a', '1', '0', 'udp', '60', '-g', '10.7.0.1').ordered
     expect(Open3).to have_received(:capture3)
-      .with('timeout', '40', 'natpmpc', '-a', '1', '0', 'tcp', '60', '-g', '10.7.0.1').ordered
+      .with('timeout', '5', 'natpmpc', '-a', '1', '0', 'tcp', '60', '-g', '10.7.0.1').ordered
   end
 
-  it 'preserves the minimum command timeout' do
-    config[:loop_freq] = 5
-    stub_mapping('udp', stdout: udp_output, timeout: '5')
-    stub_mapping('tcp', stdout: tcp_output, timeout: '5')
+  it 'bounds the command timeout independently of the configured polling interval' do
+    config[:loop_freq] = 600
+    stub_mapping('udp', stdout: udp_output)
+    stub_mapping('tcp', stdout: tcp_output)
 
     expect(source.current_port).to eq(54_321)
   end

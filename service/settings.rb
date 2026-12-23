@@ -170,19 +170,19 @@ module Service
 
     # Call inside the transaction that resolved config. Rewrite only the client's private snapshot.
     def bind_integration!(address, config)
+      stored_binding = binding_record(address)
       return unless credentials_present?(address)
 
       value = config[address]
       return unless Destinations.identity(address, value)
 
-      binding = existing_binding(address, value)
+      binding = existing_binding(address, value, stored_binding)
       effective_url = Destinations.effective_url(address, value, binding)
-      unless binding['destination'] == Destinations.identity(address, effective_url)
-        Destinations.confirmation_required!(address)
-      end
+      identity = Destinations.identity(address, effective_url)
+      Destinations.confirmation_required!(address) unless binding['destination'] == identity
 
       config[address] = effective_url.freeze
-      write_binding(address, binding) unless binding_record(address)['destination']
+      write_binding(address, binding) unless stored_binding['destination']
     end
 
     def integration_values(address, stored_values: nil)
@@ -338,8 +338,7 @@ module Service
       end
     end
 
-    def existing_binding(address, value)
-      binding = binding_record(address)
+    def existing_binding(address, value, binding = binding_record(address))
       return binding if binding['destination']
 
       configured = Destinations.identity(address, value)

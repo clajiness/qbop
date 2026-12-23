@@ -7,6 +7,24 @@ RSpec.describe 'Integration credential destination settings' do # rubocop:disabl
 
   before { SpecDatabase.reset! }
 
+  it 'validates the shape of stored bindings and accepts the legacy digest format' do
+    destinations = Service::IntegrationDestinations
+    digest = 'a' * 64
+    binding = { 'destination' => digest, 'legacy_address' => 'b' * 64, 'revision' => 'c' * 32 }
+    expect(destinations.record(digest)).to eq('destination' => digest)
+    expect(destinations.record(JSON.generate(binding))).to eq(binding)
+    expect(destinations.record(JSON.generate(binding.slice('revision')))).to eq(binding.slice('revision'))
+
+    ['[]', 'null', '"secret-shaped-input"', '{"destination":{}}', '{"revision":false}',
+     JSON.generate(binding.slice('legacy_address')), '{"private-field":true}'].each do |invalid|
+      diagnostic = 'Integration destination record is unreadable'
+      expect { destinations.record(invalid) }
+        .to raise_error(Service::IntegrationError::ConfigurationError, diagnostic) do |error|
+          expect(error.cause).to be_nil
+        end
+    end
+  end
+
   it 'keeps saved credentials bound across settings instances and allows a deliberate move after they are cleared' do
     settings.set(:qbit_addr, 'https://qbit.test/proxy')
     settings.set(:qbit_api_key, 'initial-synthetic-token')

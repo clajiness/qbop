@@ -975,7 +975,8 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
       expect(client.get(path).status).to eq(401)
       expect(client.get(path, 'HTTP_AUTHORIZATION' => 'Bearer malformed').status).to eq(401)
       expect(client.get(path, 'HTTP_AUTHORIZATION' => 'Bearer transient-access-token').status).to eq(401)
-      expect(client.get(path, 'HTTP_AUTHORIZATION' => "Bearer #{issued_key.token}").status).to be_between(200, 299)
+      status = client.get(path, 'HTTP_AUTHORIZATION' => "Bearer #{issued_key.token}").status
+      expect(status).to eq(path == '/api/health' ? 503 : 200)
     end
   end
 end

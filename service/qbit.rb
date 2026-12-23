@@ -9,6 +9,8 @@ module Service
       @config = config.slice(:qbit_user, :qbit_pass, :qbit_api_key).transform_values { |value| value.dup.freeze }.freeze
       @conn = IntegrationHttp.connection(config[:qbit_addr], setting: 'QBIT_ADDR', timeout: REQUEST_TIMEOUT,
                                                              verify: config[:qbit_ssl_verify])
+    rescue IntegrationError::InvalidConfiguration
+      raise
     rescue StandardError => e
       raise IntegrationError.safe("qBittorrent configuration failed: #{IntegrationError.describe(e)}"), cause: nil
     end

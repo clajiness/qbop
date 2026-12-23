@@ -1,8 +1,9 @@
 require_relative 'settings'
 require_relative 'port_source'
+require_relative 'synchronization_health'
 
 module Service
-  # Only non-secret startup values needed to interpret synchronization statistics.
+  # Non-secret configuration and acknowledgment state shared with the web app.
   module SynchronizationConfiguration
     KEYS = %i[port_source opnsense_skip qbit_skip loop_freq].freeze
     OPNSENSE_ADDRESS = :opnsense_interface_addr
@@ -20,6 +21,7 @@ module Service
     @mutex = Mutex.new
     @snapshot = nil
     @opnsense_observation = nil
+    @opnsense_ack_revision = 0
 
     def self.capture(config)
       snapshot = from_config(config)
@@ -49,7 +51,23 @@ module Service
     end
 
     def self.clear_opnsense_observation(unless_target: nil)
-      @mutex.synchronize { @opnsense_observation = nil unless @opnsense_observation&.last == unless_target }
+      discarded = @mutex.synchronize do
+        next if @opnsense_observation&.last == unless_target
+
+        @opnsense_observation.tap { @opnsense_observation = nil }
+      end
+      SynchronizationHealth::INSTANCE.invalidate(:opnsense) if discarded
+    end
+
+    # A WireGuard change can invalidate an acknowledged apply while the
+    # synchronizer is waiting to commit its local result.
+    def self.invalidate_opnsense_acknowledgment
+      @mutex.synchronize { @opnsense_ack_revision += 1 }
+      SynchronizationHealth::INSTANCE.invalidate(:opnsense)
+    end
+
+    def self.opnsense_ack_revision
+      @mutex.synchronize { @opnsense_ack_revision }
     end
 
     def self.opnsense_status_source(settings)
@@ -75,9 +93,15 @@ module Service
       from_config(KEYS.to_h { |key| [key, settings.value(key)] })
     end
 
+    def self.configured_port_source(config)
+      PortSource.name(config).dup.freeze
+    rescue PortSource::ConfigurationError
+      nil
+    end
+
     def self.from_config(config)
       Snapshot.new(
-        port_source: PortSource.name(config).dup.freeze,
+        port_source: configured_port_source(config),
         opnsense_skip: config[:opnsense_skip].to_s.downcase == 'true',
         qbit_skip: config[:qbit_skip].to_s.downcase == 'true',
         loop_freq: config.fetch(:loop_freq)
