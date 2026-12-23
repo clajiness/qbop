@@ -66,9 +66,20 @@ The UI stays available during setup. Status indicators and `/api/health` reflect
 
 The [Compose sample](docker-compose/docker-compose.yml) uses the [published image](https://github.com/clajiness/qbop/pkgs/container/qbop) and enables local browser login. It mounts `data` at `/opt/qbop/data/` and `log` at `/opt/qbop/log/`. Keep the data volume across replacements to retain the database, session secret, and settings encryption key. See [Encrypted credentials and backups](#encrypted-credentials-and-backups).
 
+The image runs as UID/GID `1234:1234`. The Compose sample drops all capabilities, enables `no-new-privileges`, and mounts the root filesystem read-only with a writable 16 MiB `/tmp`. For plain Docker, keep your existing volume mounts and add these options when creating the container.
+
+```bash
+--cap-drop=ALL --security-opt=no-new-privileges:true --read-only \
+  --tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 --stop-timeout=960
+```
+
+Docker checks process liveness with `GET /healthz` over container loopback. A successful check returns an empty HTTP 204. The authenticated `/api/health` endpoint continues to report synchronization readiness.
+
 ### Updating qbop
 
-Back up your Compose file and data volume. Update any pinned release tag when moving to a new release, or select the updated digest if you pin by digest. Add `stop_grace_period: 16m` to existing Compose files before recreating the service. For a plain Docker deployment, set the container stop timeout to 960 seconds. Schedule the first replacement outside a WireGuard import because the outgoing process still uses its previous shutdown behavior.
+1. Back up your Compose file and data volume. Update any pinned release tag or digest and copy `cap_drop`, `security_opt`, `read_only`, `tmpfs`, and `stop_grace_period: 16m` from the sample into your Compose file.
+2. Before recreating qbop, check the existing data and log volumes or bind mounts. [Repair permissions](#existing-volume-permissions) if ownership differs from container UID/GID `1234:1234` or if the modes differ from `0700` for directories and `0600` for files. For example, 7B can leave directories at `0755` and the database and log at `0644`. Fresh Docker volumes receive the required ownership and modes from the image.
+3. Pull the image and recreate qbop with the same mounts. Schedule the first replacement outside a WireGuard import because the outgoing process still uses its previous shutdown behavior.
 
 ```bash
 docker compose pull qbop
@@ -76,6 +87,18 @@ docker compose up -d --force-recreate qbop
 ```
 
 For older installations, see the notes for [v3.6.0 settings and migrations](#upgrading-to-v360) and [2.x to 3.0 authentication changes](#upgrading-from-qbop-2x-to-30).
+
+#### Existing volume permissions
+
+Stop qbop with `docker compose stop qbop` before changing either volume. On the Docker host, set `DATA_DIR` and `LOG_DIR` to your existing bind paths or to the volume mountpoints reported by `docker volume inspect`. With rootless Docker or user namespace remapping, substitute the host IDs that map to container UID/GID `1234:1234` in the `chown` command.
+
+```bash
+sudo find "$DATA_DIR" "$LOG_DIR" -xdev \( -type d -o -type f \) -exec chown 1234:1234 {} +
+sudo find "$DATA_DIR" "$LOG_DIR" -xdev -type d -exec chmod 0700 {} +
+sudo find "$DATA_DIR" "$LOG_DIR" -xdev -type f -exec chmod 0600 {} +
+```
+
+These repairs keep the SQLite database and any sidecars, session secret, settings encryption key, lock files, and log history in place. Keep each volume mounted at its original path when recreating the container.
 
 ### Image tags
 

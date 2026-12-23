@@ -697,7 +697,11 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
         Setting.create(name: 'qbit_pass', value: 'enc:v1:unreadable-credential')
         file_logger = instance_double(Service::EventLogger)
         stdout_logger = instance_double(Logger)
-        allow(Service::EventLogger).to receive(:new).and_return(file_logger)
+        if stdout
+          expect(Service::EventLogger).not_to receive(:new)
+        else
+          expect(Service::EventLogger).to receive(:new).with('log/qbop.log', 10, 5_120_000).and_return(file_logger)
+        end
         allow(Logger).to receive(:new).with($stdout).and_return(stdout_logger)
         expect(Service::SettingsEncryption).not_to receive(:new)
 

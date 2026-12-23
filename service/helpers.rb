@@ -257,21 +257,19 @@ module Service
     end
 
     def logger_instance
-      default = EventLogger.new('log/qbop.log', 10, 5_120_000)
-
-      if true?(settings.value(:log_to_stdout))
-        Logger.new($stdout)
-      else
-        default
-      end
-    rescue StandardError
-      default
+      stdout_logger || EventLogger.new('log/qbop.log', 10, 5_120_000)
     end
 
     private
 
     def settings
       @settings ||= Settings.new
+    end
+
+    def stdout_logger
+      Logger.new($stdout) if true?(settings.value(:log_to_stdout))
+    rescue StandardError
+      nil
     end
 
     def tail_lines(path, line_limit)

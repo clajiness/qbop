@@ -50,7 +50,7 @@ Names whose normalized form is `latest`, a numeric release alias (`v3`, `v3.7`, 
 
 ## Validation and concurrency
 
-Before promotion, the publisher checks both AMD64 and ARM64 manifests and source/base labels. Isolated containers verify the released Ruby version, actual CPU architecture, byte-for-byte Gemfile/lockfile contents, and application startup with local HTTP. Failed validation does not change production tags.
+Before promotion, the publisher checks both AMD64 and ARM64 manifests and source/base labels. Isolated containers verify the released Ruby version, actual CPU architecture, byte-for-byte Gemfile/lockfile contents, and application startup with local HTTP. For hardened releases, the smoke test also runs with the Compose isolation settings and checks process privileges, file ownership, local liveness, and authenticated readiness. Failed validation does not change production tags.
 
 One `qbop-release-publish` Actions concurrency group covers the entire shared job, including building. This deliberately serializes builds as well as publication, avoiding competing candidates and extra orchestration. It does not cancel the running job and queues pending jobs with `queue: max`; see [GitHub concurrency behavior](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency). Source refs, the current release, registry versions, and the security base digest are checked again before individual tag writes. Legacy SHA tags are preserved, and final digest reads verify publication.
 

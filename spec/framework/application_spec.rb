@@ -146,6 +146,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
       expect(response.headers['cache-control']).to eq('private, no-store')
       expect(client.post('/settings/loop_freq').status).to eq(503)
       expect(client.get('/auth/openid_connect/callback').status).to eq(503)
+      expect(client.get('/healthz', 'REMOTE_ADDR' => '127.0.0.1').status).to eq(503)
     end
   end
 
@@ -182,6 +183,45 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(setup.status).to eq(200)
     expect_security_headers(setup, referrer: 'same-origin')
     expect(setup['cache-control']).to eq('private, no-store')
+  end
+
+  it 'serves a credential-free loopback probe independently of authenticated readiness' do
+    client = Rack::MockRequest.new(app)
+
+    %w[127.0.0.1 ::1].each do |address|
+      response = client.get('/healthz', 'REMOTE_ADDR' => address)
+      expect(response.status).to eq(204)
+      expect(response.body).to be_empty
+      expect(response['cache-control']).to eq('private, no-store')
+      expect(response['set-cookie']).to be_nil
+    end
+    expect(client.post('/healthz', 'REMOTE_ADDR' => '127.0.0.1').status).to eq(404)
+    expect(client.get('/healthz', 'REMOTE_ADDR' => '192.0.2.1', 'HTTP_X_FORWARDED_FOR' => '127.0.0.1').status)
+      .to eq(404)
+    expect(client.get('/api/health', 'REMOTE_ADDR' => '127.0.0.1').status).to eq(401)
+  end
+
+  %w[enforce report-only].each do |mode|
+    it "keeps the OIDC issuer out of liveness responses in #{mode} CSP mode" do
+      issuer = 'https://private-idp.example.test'
+      ENV.update(
+        'OIDC_ENABLED' => 'true', 'OIDC_ISSUER' => "#{issuer}/oidc", 'OIDC_CLIENT_ID' => 'fixture',
+        'OIDC_CLIENT_SECRET' => 'fixture-secret', 'OIDC_PUBLIC_URL' => 'https://qbop.example.test', 'CSP_MODE' => mode
+      )
+      client = Rack::MockRequest.new(app)
+
+      [['127.0.0.1', 204], ['192.0.2.1', 404]].each do |address, status|
+        response = client.get('/healthz', 'REMOTE_ADDR' => address)
+        expect(response.status).to eq(status)
+        expect(response.body).to be_empty
+        expect(response.headers).to eq('cache-control' => 'private, no-store')
+      end
+
+      browser = client.get('/setup')
+      header = Framework::SecurityHeaders::CSP_HEADERS.fetch(mode)
+      expect(browser[header]).to eq("#{Framework::SecurityHeaders::POLICY} #{issuer}")
+      expect(browser['x-frame-options']).to eq('DENY')
+    end
   end
 
   it 'protects browser, authentication, API and error responses across the full stack' do

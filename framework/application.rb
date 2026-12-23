@@ -12,7 +12,9 @@ module Framework
       web = web_app(session_secret, auth_config)
       api = CachePolicy.new(API)
 
-      SecurityHeaders.new(router(web, api), auth_config: auth_config)
+      app = SecurityHeaders.new(router(web, api), auth_config: auth_config)
+      # Keep the probe independent of browser policy, including the configured OIDC origin.
+      ->(env) { env['PATH_INFO'] == '/healthz' ? liveness_response(env) : app.call(env) }
     end
 
     def self.router(web, api)
@@ -27,6 +29,18 @@ module Framework
       end
     end
     private_class_method :router
+
+    def self.liveness_response(env)
+      local = %w[127.0.0.1 ::1].include?(env['REMOTE_ADDR'])
+      probe = %w[GET HEAD].include?(env['REQUEST_METHOD'])
+      status = if local && probe
+                 Lifecycle::INSTANCE.stopping? ? 503 : 204
+               else
+                 404
+               end
+      [status, { 'cache-control' => CachePolicy::POLICY }, []]
+    end
+    private_class_method :liveness_response
 
     def self.shutdown_response(api)
       content_type, body = if api
