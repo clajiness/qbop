@@ -4,8 +4,8 @@ require_relative 'settings'
 module Service
   # Descriptions and controls for the browser editor; resolution and validation remain in Settings.
   class SettingsPresentation
-    TLS_VERIFICATION_DESCRIPTION = 'Verify the HTTPS certificate and hostname (default: true). ' \
-                                   'Disabling it lets attackers pose as the server and intercept credentials.'.freeze
+    TLS_VERIFICATION_DESCRIPTION = 'Verify the HTTPS certificate and hostname (on by default). ' \
+                                   'Disabling it lets attackers mimic the server and intercept credentials.'.freeze
 
     GROUPS = {
       'Application' => {

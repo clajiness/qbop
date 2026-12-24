@@ -28,16 +28,6 @@
   built: <%= h(@build_date) %>
 </blockquote>
 
-<h4><em>schema version</em></h4>
-<blockquote>
-  <%= h(@schema_version) %>
-</blockquote>
-
-<h4><em>ruby version</em></h4>
-<blockquote>
-  <%= h(@ruby_version) %>
-</blockquote>
-
 <h4><em>app uptime</em></h4>
 <blockquote>
   <%= h(@uptime) %>
@@ -59,50 +49,58 @@
 </blockquote>
 <hr>
 
-<h4><em>configuration</em></h4>
-<blockquote>
-  UI_MODE: <%= h(@ui_mode) %><br>
-  LOOP_FREQ: <%= h(@loop_freq) %><br>
-  REQUIRED_ATTEMPTS: <%= h(@required_attempts) %><br>
-  LOG_LINES: <%= h(@log_lines) %><br>
-  LOG_REVERSE: <%= h(@log_reverse) %><br>
-  LOG_TO_STDOUT: <%= h(@log_to_stdout) %><br>
-  PORT_SOURCE: <%= h(@port_source_name) %><br>
-  GLUETUN_ADDR: <%= h(@gluetun_addr) %><br>
-  GLUETUN_API_KEY: <%= @credential_masks.fetch(:gluetun_api_key) %><br>
-  GLUETUN_USER: <%= @credential_masks.fetch(:gluetun_user) %><br>
-  GLUETUN_PASS: <%= @credential_masks.fetch(:gluetun_pass) %><br>
-  GLUETUN_SSL_VERIFY: <%= h(@gluetun_ssl_verify) %><br>
-  PROTON_GATEWAY: <%= h(@proton_gateway) %><br>
-  OPN_SKIP: <%= h(@opn_skip) %><br>
-  OPN_INTERFACE_ADDR: <%= h(@opn_interface_addr) %><br>
-  OPN_API_KEY: <%= @credential_masks.fetch(:opn_api_key) %><br>
-  OPN_API_SECRET: <%= @credential_masks.fetch(:opn_api_secret) %><br>
-  OPN_ALIAS_NAME: <%= h(@opn_alias_name) %><br>
-  OPN_PROTON_ALIAS_NAME: <%= h(@opn_proton_alias_name) %><br>
-  OPN_SSL_VERIFY: <%= h(@opn_ssl_verify) %><br>
-  QBIT_SKIP: <%= h(@qbit_skip) %><br>
-  QBIT_ADDR: <%= h(@qbit_addr) %><br>
-  QBIT_API_KEY: <%= @credential_masks.fetch(:qbit_api_key) %><br>
-  QBIT_USER: <%= @credential_masks.fetch(:qbit_user) %><br>
-  QBIT_PASS: <%= @credential_masks.fetch(:qbit_pass) %><br>
-  QBIT_SSL_VERIFY: <%= h(@qbit_ssl_verify) %><br>
-  WEB_AUTH_ENABLED: <%= h(@web_auth_enabled) %><br>
-  OIDC_ENABLED: <%= h(@oidc_enabled) %><br>
-  OIDC_ISSUER: <%= h(@oidc_issuer) %><br>
-  OIDC_CLIENT_ID: <%= h(@oidc_client_id) %><br>
-  OIDC_CLIENT_SECRET: <%= h(@oidc_client_secret) %><br>
-  OIDC_PUBLIC_URL: <%= h(@oidc_public_url) %><br>
-  OIDC_AUTO_REDIRECT: <%= h(@oidc_auto_redirect) %><br>
-  LOCAL_LOGIN_ENABLED: <%= h(@local_login_enabled) %>
-</blockquote>
-<hr>
+<details class="about-technical-details">
+  <summary>technical details</summary>
 
-<h4><em>ruby gems</em></h4>
-<section>
-  <pre>
-<% @gemfile.each do |line| %>
-<%= h(line) %>
-<% end %>
-  </pre>
-</section>
+  <h4><em>schema version</em></h4>
+  <blockquote>
+    <%= h(@schema_version) %>
+  </blockquote>
+
+  <h4><em>ruby version</em></h4>
+  <blockquote>
+    <%= h(@ruby_version) %>
+  </blockquote>
+
+  <h4><em>configuration</em></h4>
+  <blockquote>
+    UI_MODE: <%= h(@ui_mode) %><br>
+    LOOP_FREQ: <%= h(@loop_freq) %><br>
+    REQUIRED_ATTEMPTS: <%= h(@required_attempts) %><br>
+    LOG_LINES: <%= h(@log_lines) %><br>
+    LOG_REVERSE: <%= h(@log_reverse) %><br>
+    LOG_TO_STDOUT: <%= h(@log_to_stdout) %><br>
+    PORT_SOURCE: <%= h(@port_source_name) %><br>
+    GLUETUN_ADDR: <%= h(@gluetun_addr) %><br>
+    GLUETUN_API_KEY: <%= @credential_masks.fetch(:gluetun_api_key) %><br>
+    GLUETUN_USER: <%= @credential_masks.fetch(:gluetun_user) %><br>
+    GLUETUN_PASS: <%= @credential_masks.fetch(:gluetun_pass) %><br>
+    GLUETUN_SSL_VERIFY: <%= h(@gluetun_ssl_verify) %><br>
+    PROTON_GATEWAY: <%= h(@proton_gateway) %><br>
+    OPN_SKIP: <%= h(@opn_skip) %><br>
+    OPN_INTERFACE_ADDR: <%= h(@opn_interface_addr) %><br>
+    OPN_API_KEY: <%= @credential_masks.fetch(:opn_api_key) %><br>
+    OPN_API_SECRET: <%= @credential_masks.fetch(:opn_api_secret) %><br>
+    OPN_ALIAS_NAME: <%= h(@opn_alias_name) %><br>
+    OPN_PROTON_ALIAS_NAME: <%= h(@opn_proton_alias_name) %><br>
+    OPN_SSL_VERIFY: <%= h(@opn_ssl_verify) %><br>
+    QBIT_SKIP: <%= h(@qbit_skip) %><br>
+    QBIT_ADDR: <%= h(@qbit_addr) %><br>
+    QBIT_API_KEY: <%= @credential_masks.fetch(:qbit_api_key) %><br>
+    QBIT_USER: <%= @credential_masks.fetch(:qbit_user) %><br>
+    QBIT_PASS: <%= @credential_masks.fetch(:qbit_pass) %><br>
+    QBIT_SSL_VERIFY: <%= h(@qbit_ssl_verify) %><br>
+    WEB_AUTH_ENABLED: <%= h(@web_auth_enabled) %><br>
+    OIDC_ENABLED: <%= h(@oidc_enabled) %><br>
+    OIDC_ISSUER: <%= h(@oidc_issuer) %><br>
+    OIDC_CLIENT_ID: <%= h(@oidc_client_id) %><br>
+    OIDC_CLIENT_SECRET: <%= h(@oidc_client_secret) %><br>
+    OIDC_PUBLIC_URL: <%= h(@oidc_public_url) %><br>
+    OIDC_AUTO_REDIRECT: <%= h(@oidc_auto_redirect) %><br>
+    LOCAL_LOGIN_ENABLED: <%= h(@local_login_enabled) %>
+  </blockquote>
+  <hr>
+
+  <h4><em>ruby gemfile</em></h4>
+  <pre><%= h(@gemfile.join) %></pre>
+</details>

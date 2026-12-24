@@ -134,7 +134,7 @@ Run `docker compose restart qbop` after saving a setting marked **Restart requir
 
 Changing an effective integration URL or credential pauses that integration's background synchronization until restart. A cycle already working with the previous connection can finish before the settings change is saved.
 
-Status and health use the running job's settings. The About page shows configured values, including changes awaiting a restart. See [API](#api) for pending-restart metadata.
+Status and health use the running job's settings. Settings shows both TLS verification values when the configured and running modes differ. Open **technical details** on the About page for the configured values, database schema version, Ruby version, and complete Gemfile. See [API](#api) for pending-restart metadata.
 
 ### Moving from ENV to Settings
 
@@ -247,7 +247,7 @@ These settings apply only when `PORT_SOURCE=gluetun`.
 | `OPN_PROTON_ALIAS_NAME` | | Supported backwards-compatible fallback when `OPN_ALIAS_NAME` is unset, empty, or whitespace-only. Existing configurations continue working. |
 | `OPN_SSL_VERIFY` | `true` | Verify HTTPS certificates and hostnames. See the [risks of opting out](#integration-urls-and-https-upgrades). |
 
-The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/about` returns it as `opn_alias_name`. The existing `opn_proton_alias_name` API field continues showing the configured legacy value.
+The About page displays the effective alias under `OPN_ALIAS_NAME` in **technical details**, and `/api/about` returns it as `opn_alias_name`. The existing `opn_proton_alias_name` API field continues showing the configured legacy value.
 
 #### qBittorrent settings
 
@@ -544,7 +544,9 @@ Stats and history show downstream synchronization status for OPNsense and qBitto
 | `error` | The most recent synchronization write failed; check the logs for the detailed reason. |
 | `skipped` | The integration was skipped. |
 
-The status panel shows the last observed saved OPNsense alias port and the current apply status after a successful read for the configured destination and alias. Until the configured target has a usable observation, the status panel shows unknown values and API stats use the startup values, including `current_port: 0`. Health requires a fresh acknowledged apply or an exact saved-alias match to the existing acknowledgment for the current forwarded port. After a successful read, the panel can still show `pending` during port-source outages. The running firewall port is unknown. History keeps the recorded result for each transition. The OPNsense API history fields `status` and `synced_at` retain their existing format. In API stats, `opnsense.current_port` reports the saved alias until the selected target has an acknowledged configuration update. Afterward it reports the tracked configuration port and can lag a later saved change while its apply is pending.
+The dashboard labels skipped integrations `disabled`. For an enabled OPNsense integration, `alias port` is the last observed saved port for the configured destination and alias. The panel also shows the current apply status and the time of the last configuration update. Until the configured target has a usable observation, the panel shows unknown values and API stats use the startup values, including `current_port: 0`. Health requires a fresh acknowledged apply or an exact saved-alias match to the existing acknowledgment for the current forwarded port. After a successful read, the panel can still show `pending` during port-source outages.
+
+History keeps the recorded result for each transition. Timestamps in the `opnsense` column record completed configuration work. The running firewall port is unknown. The OPNsense API history fields `status` and `synced_at` retain their existing format. In API stats, `opnsense.current_port` reports the saved alias until the selected target has an acknowledged configuration update. Afterward it reports the tracked configuration port and can lag a later saved change while its apply is pending.
 
 qbop retains the OPNsense historical maximum for time on the same port across destination and alias changes. The browser shows the record under `opnsense` in the longest-time section, and `/api/stats` reports it in seconds as `records.longest_time_on_same_port.opnsense`.
 

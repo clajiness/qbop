@@ -116,7 +116,7 @@
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/history</code></legend>
     <p>returns port transitions in reverse chronological order with their <code>source</code> identity and opnsense and qbittorrent synchronization status. existing transitions remain associated with proton.</p>
-    <p>for new opnsense reconciliation, the compatibility fields <code>status: "synced"</code> and <code>synced_at</code> record an acknowledged reconfigure and matching saved alias readback. the running firewall port is unknown.</p>
+    <p>opnsense timestamps in history record completed configuration work. for new opnsense reconciliation, the compatibility fields <code>status: "synced"</code> and <code>synced_at</code> record an acknowledged reconfigure and matching saved alias readback. the running firewall port is unknown.</p>
     <ul>
       <li><code>page</code> — optional positive integer; defaults to <code>1</code>.</li>
       <li><code>per_page</code> — optional <code>25</code>, <code>50</code>, or <code>100</code>; defaults to <code>25</code>.</li>

@@ -60,6 +60,11 @@
   min-width: 48rem;
 }
 
+.api-endpoint {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .api-endpoint pre {
   overflow-x: auto;
 }

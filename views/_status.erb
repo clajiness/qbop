@@ -21,12 +21,11 @@
 <h4><em>opnsense</em> <span class="<%= @opn_connected ? 'green-dot' : 'red-dot' %>"></span></h4>
 <blockquote>
   <% if @opn_skip %>
-  skipped per the OPN_SKIP setting
+  disabled
   <% else %>
-  saved alias port: <%= h(@opn_saved_port || 'unknown') %><br>
+  alias port: <%= h(@opn_saved_port || 'unknown') %><br>
   apply: <%= h(@opn_apply_status) %><br>
-  running port: unknown<br>
-  last configuration update: <%= h(@opn_stats.updated_at || 'unknown') %><br>
+  last updated: <%= h(@opn_stats.updated_at || 'unknown') %><br>
   last checked: <%= h(@opn_stats.last_checked || 'unknown') %><br>
   &#916;: <%= h(@opn_delta) %>
   <% end %>
@@ -35,7 +34,7 @@
 <h4><em>qbittorrent</em> <span class="<%= @qbit_connected ? 'green-dot' : 'red-dot' %>"></span></h4>
 <blockquote>
   <% if @qbit_skip %>
-  skipped per the QBIT_SKIP setting
+  disabled
   <% else %>
   current port: <%= h(@qbit_stats.current_port) %><br>
   <% if @transition %>sync: <%= h(@transition.sync_status('qbit')) %><br><% end %>

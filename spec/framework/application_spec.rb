@@ -1213,6 +1213,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(docs_page.body).to include(
       'api reference', '/api/health', 'Authorization: Bearer &lt;api-key&gt;', 'href="/api-keys"',
       'POST</strong> <code>/api/tools/pubkey</code>', 'protonvpn', 'opnsense', 'qbittorrent', 'wireguard', 'ruby',
+      'opnsense timestamps in history record completed configuration work',
       'acknowledged reconfigure and matching saved alias readback', 'the running firewall port is unknown',
       'is the historical maximum in seconds. qbop retains this record across opnsense destination and alias changes.'
     )

@@ -170,12 +170,15 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     settings.set(:opnsense_skip, true)
     settings.set(:qbit_skip, true)
 
-    response = web_request.get('/partials/status')
-    expect(response.body).to include('skipped per the OPN_SKIP setting', 'skipped per the QBIT_SKIP setting')
+    disabled_section = ->(name) { %r{<em>#{name}</em>[^\n]+</h4>\s*<blockquote>\s*disabled\s*</blockquote>} }
+    %w[/ /partials/status].each do |path|
+      response = web_request.get(path)
+      expect(response.body).to match(disabled_section.call('opnsense')).and match(disabled_section.call('qbittorrent'))
+    end
     settings.set(:qbit_skip, false)
     response = web_request.get('/partials/status')
-    expect(response.body).to include('skipped per the OPN_SKIP setting')
-    expect(response.body).not_to include('skipped per the QBIT_SKIP setting')
+    expect(response.body).to match(disabled_section.call('opnsense'))
+    expect(response.body).not_to match(disabled_section.call('qbittorrent'))
   end
 
   it 'uses stored log defaults for the page and live partial' do
@@ -270,7 +273,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       response = web_request.get('/partials/status')
       expect(response.status).to eq(200)
       expect(response.body.split('<em>opnsense</em>').last.split('<em>qbittorrent</em>').first)
-        .to include('saved alias port: 34567', 'apply: pending', 'running port: unknown')
+        .to include('alias port: 34567', 'apply: pending')
       expect(response.body.split('<em>qbittorrent</em>').last).to include('sync: synced')
       expect(old_history.refresh.values).to eq(old_values)
 
@@ -282,7 +285,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       PortTransition.mark_opnsense_apply_acknowledged(23_456, transition_ids: target.pending_apply_transition_ids)
       target.complete_opnsense_apply(23_456)
       response = web_request.get('/partials/status')
-      expect(response.body).to include('saved alias port: 23456', 'apply: acknowledged', 'running port: unknown')
+      expect(response.body).to include('alias port: 23456', 'apply: acknowledged')
       expect(response.body).not_to include('apply: pending')
       expect(old_history.refresh.values).to eq(old_values)
     end
@@ -307,7 +310,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     target.clear_pending_apply
 
     response = web_request.get('/partials/status')
-    expect(response.body).to include('apply: unknown', 'running port: unknown')
+    expect(response.body).to include('apply: unknown')
     expect(response.body).not_to include('apply: pending')
   end
 
@@ -424,12 +427,21 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.body).to match(
       %r{<h4><em>image</em></h4>\s*<blockquote>\s*commit:\s*unknown\s*<br>\s*built: unknown\s*</blockquote>}
     )
-    headings = response.body.scan(%r{<h4><em>(.*?)</em></h4>}).flatten
-    expect(headings.first(6)).to eq(
-      ['app version', 'image', 'schema version', 'ruby version', 'app uptime', 'github repo']
-    )
-    expect(headings).not_to include('commit', 'build date')
     expect(response.body).not_to include('BASIC_AUTH_ENABLED', 'BASIC_AUTH_USER', 'BASIC_AUTH_PASS')
+  end
+
+  it 'keeps About essentials visible with diagnostics in a closed native disclosure' do
+    response = web_request.get('/about')
+    overview, details = response.body.split('<details class="about-technical-details">')
+    headings = overview.scan(%r{<h4><em>(.*?)</em></h4>}).flatten
+
+    expect(headings).to eq(['app version', 'image', 'app uptime', 'github repo', 'account'])
+    expect(overview).to include('href="/api-keys"')
+    expect(details).to match(%r{\A\s*<summary>technical details</summary>})
+    expect(details.scan(%r{<h4><em>(.*?)</em></h4>}).flatten)
+      .to eq(['schema version', 'ruby version', 'configuration', 'ruby gemfile'])
+    expect(details[%r{<pre>(.*?)</pre>\s*</details>}m, 1])
+      .to eq(Rack::Utils.escape_html(File.read('Gemfile').rstrip))
   end
 
   it 'always shows authentication defaults while masking secrets' do
@@ -856,7 +868,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       previous_port: 11_111, new_port: 12_345, opnsense_skipped: false, qbit_skipped: false
     )
     pending = web_request.get('/partials/status')
-    expect(pending.body).to include('apply: unknown', 'sync: pending', 'running port: unknown')
+    expect(pending.body).to include('alias port: unknown', 'apply: unknown', 'last updated: unknown', 'sync: pending')
+    expect(pending.body).not_to include('running port:', 'last configuration update:')
 
     target = SpecDatabase.observe_opnsense_status!
     target.set_pending_apply(transition.new_port, [transition.id])
@@ -865,7 +878,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     response = web_request.get('/partials/status')
     expect(response.status).to eq(200)
     expect(response['cache-control']).to eq('private, no-store')
-    expect(response.body).to include('saved alias port: 12345', 'apply: acknowledged', 'sync: pending')
+    expect(response.body).to include('alias port: 12345', 'apply: acknowledged', 'sync: pending')
     expect(response.body).not_to include('<!doctype', '<script', 'terminal-nav', '<form')
 
     PortTransition.mark_error('qbit', transition.new_port)
@@ -1004,7 +1017,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
 
     expect(response.body).to include("<td>#{synced.refresh.opnsense_synced_at}</td>")
     expect(response.body).to include("<td>#{synced.qbit_synced_at}</td>")
-    expect(response.body).to include('<td>pending</td>', '<td>error</td>', '<td>skipped</td>')
+    expect(response.body).to include('<th>opnsense</th>', '<td>pending</td>', '<td>error</td>', '<td>skipped</td>')
+    expect(response.body).not_to include('opnsense configuration</th>', 'The running firewall port is unknown.')
     expect(response.body).not_to match(%r{<td>\s*synced\s*</td>})
   end
 

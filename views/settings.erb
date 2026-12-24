@@ -3,8 +3,8 @@
 <hr>
 
 <h4><em>settings</em></h4>
-<p>Settings configured through environment variables (such as Docker Compose) take priority and cannot be changed here. Otherwise, qbop uses your saved settings or the built-in defaults. Use <strong>Clear</strong> to remove a saved value.</p>
-<p>Settings marked <strong>Restart required</strong> take effect after restarting qbop. Theme and log viewer preferences apply without a restart.</p>
+<p>Environment variables take priority over saved values and defaults. Use <strong>Clear qbop override</strong> to remove a saved value.</p>
+<p>Restart qbop to apply settings marked <strong>Restart required</strong>.</p>
 
 <% if @settings_notice %>
 <div class="terminal-alert terminal-alert-primary" role="status"><%= h(@settings_notice) %></div>
@@ -35,10 +35,7 @@
 
 <% @settings_sections.each do |section, entries| %>
 <details class="settings-section">
-  <summary class="settings-section-summary">
-    <span><%= h(section) %></span>
-    <span class="settings-section-count">(<%= entries.size %>)</span>
-  </summary>
+  <summary class="settings-section-summary"><%= h(section) %></summary>
   <% if section == 'Browser sessions' %>
   <p>When both limits are enabled, the idle limit must be at most the maximum age.</p>
   <% end %>
@@ -54,11 +51,16 @@
       <% if entry.restart_required? %><span class="setting-restart"><span aria-hidden="true"> · </span>Restart required</span><% end %>
     </p>
     <p class="setting-description" id="setting-help-<%= entry.key %>"><%= h(entry.description) %></p>
-    <% if @running_tls_verification.key?(entry.key) %>
-    <p class="setting-note">Configured verification is <strong><%= entry.value ? 'enabled' : 'disabled' %></strong>. Running worker verification is <strong><%= @running_tls_verification[entry.key] ? 'enabled' : 'disabled' %></strong>.</p>
+    <% if Service::IntegrationDestinations::TLS_KEYS.value?(entry.key) %>
+    <% running_verification = @running_tls_verification[entry.key] %>
+    <% if running_verification.nil? %>
+    <p class="setting-note">Running verification: unavailable.</p>
+    <% elsif running_verification != entry.value %>
+    <p class="setting-note">Configured verification: <strong><%= entry.value ? 'enabled' : 'disabled' %></strong>. Running verification: <strong><%= running_verification ? 'enabled' : 'disabled' %></strong>.</p>
+    <% end %>
     <% end %>
     <% if entry.environment_override? && entry.database_value_present? %>
-    <p class="setting-note">A qbop override is also stored but is currently inactive.</p>
+    <p class="setting-note">Saved override is inactive.</p>
     <% end %>
     <% if entry.invalid_port_source? %>
     <p class="terminal-alert terminal-alert-error">PORT_SOURCE must be proton or gluetun. Update the environment if it manages this setting.</p>

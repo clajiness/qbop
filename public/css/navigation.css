@@ -15,6 +15,15 @@
   display: none;
 }
 
+.about-technical-details {
+  overflow-wrap: anywhere;
+}
+
+.about-technical-details > summary {
+  cursor: pointer;
+  padding: 0.5rem 0;
+}
+
 @media (max-width: 700px) {
   .terminal-nav {
     align-items: flex-start;

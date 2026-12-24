@@ -361,16 +361,19 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     page = @client.get('/settings')
     expect(page.body).to include('The running worker uses unverified HTTPS for GLUETUN_SSL_VERIFY',
                                  'Restart qbop to enable HTTPS certificate verification for GLUETUN_SSL_VERIFY')
-    expect(card(page, :gluetun_ssl_verify)).to include('Configured verification is <strong>enabled</strong>',
-                                                       'Running worker verification is <strong>disabled</strong>')
+    expect(card(page, :gluetun_ssl_verify)).to include('Configured verification: <strong>enabled</strong>',
+                                                       'Running verification: <strong>disabled</strong>')
     expect_about_gluetun_tls(configured: true, running: false)
 
     start_synchronization
-    expect(@client.get('/settings').body).not_to include('The running worker uses unverified HTTPS')
+    page = @client.get('/settings')
+    expect(page.body).not_to include('The running worker uses unverified HTTPS')
+    expect(card(page, :gluetun_ssl_verify)).not_to include('Running verification:')
     expect_about_gluetun_tls(configured: true, running: true)
 
     settings.set(:port_source, 'proton')
     start_synchronization
+    expect(card(@client.get('/settings'), :gluetun_ssl_verify)).to include('Running verification: unavailable.')
     expect_about_gluetun_tls(configured: true, running: nil)
   end
 
@@ -388,15 +391,15 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     page = @client.get('/settings')
     expect(page.body).to include('HTTPS certificate verification is configured off for GLUETUN_SSL_VERIFY')
     expect(page.body).not_to include('The running worker uses unverified HTTPS')
-    expect(card(page, :gluetun_ssl_verify)).to include('Configured verification is <strong>disabled</strong>',
-                                                       'Running worker verification is <strong>enabled</strong>')
+    expect(card(page, :gluetun_ssl_verify)).to include('Configured verification: <strong>disabled</strong>',
+                                                       'Running verification: <strong>enabled</strong>')
     expect_about_gluetun_tls(configured: false, running: true)
 
     start_synchronization.send(:run_loop_iteration)
     expect(source_request).to have_been_requested.twice
     page = @client.get('/settings')
     expect(page.body).to include('The running worker uses unverified HTTPS for GLUETUN_SSL_VERIFY')
-    expect(card(page, :gluetun_ssl_verify)).to include('Running worker verification is <strong>disabled</strong>')
+    expect(card(page, :gluetun_ssl_verify)).not_to include('Running verification:')
     expect_about_gluetun_tls(configured: false, running: false)
   end
 
@@ -641,8 +644,8 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     def expect_unobserved_opnsense_status # rubocop:disable Metrics/AbcSize
       page = @client.get('/partials/status')
-      expect(page.body).to include('saved alias port: unknown', 'apply: unknown', 'running port: unknown')
-      expect(page.body).not_to include('apply: acknowledged', 'apply: pending', 'saved alias port: 51820')
+      expect(page.body).to include('alias port: unknown', 'apply: unknown')
+      expect(page.body).not_to include('apply: acknowledged', 'apply: pending', 'alias port: 51820')
       stats = JSON.parse(status_api_get('/api/stats').body)
       expect(stats.dig('stats', 'opnsense')).to eq(
         'current_port' => 0, 'last_changed' => nil, 'last_checked' => nil, 'delta' => 'unknown', 'connected' => false
@@ -698,7 +701,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     replacements = { opnsense_alias_name: 'replacement_alias', opnsense_interface_addr: 'https://replacement-firewall.test' }
     replacements.each do |key, value|
       it "withholds status after changing #{key} until the replacement alias is readable" do # rubocop:disable Metrics/BlockLength
-        expect(@client.get('/partials/status').body).to include('saved alias port: 51820', 'apply: acknowledged')
+        expect(@client.get('/partials/status').body).to include('alias port: 51820', 'apply: acknowledged')
         expect_historical_opnsense_record
         expect_settings_redirect(save(key, value))
         expect_unobserved_opnsense_status
@@ -738,7 +741,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         now = 100
         allow(Framework::Lifecycle).to receive(:clock) { now }
         restarted.send(:run_loop_iteration)
-        expect(@client.get('/partials/status').body).to include('saved alias port: 56789', 'apply: pending')
+        expect(@client.get('/partials/status').body).to include('alias port: 56789', 'apply: pending')
         stats = JSON.parse(status_api_get('/api/stats').body)
         expect(stats.dig('stats', 'opnsense')).to include(
           'current_port' => 56_789, 'last_changed' => nil, 'connected' => true
@@ -746,7 +749,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         expect_historical_opnsense_record
         now += 45
         restarted.send(:run_loop_iteration)
-        expect(@client.get('/partials/status').body).to include('saved alias port: 56789', 'apply: acknowledged')
+        expect(@client.get('/partials/status').body).to include('alias port: 56789', 'apply: acknowledged')
         expect_historical_opnsense_record
         expect(status_api_get('/api/health').status).to eq(200)
         expect(apply).to have_been_requested.twice
@@ -1127,7 +1130,9 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     end
   end
 
-  { opnsense_skip: %w[OPN_SKIP opnsense], qbit_skip: %w[QBIT_SKIP qbit] }.each do |key, (label, source)| # rubocop:disable Metrics/BlockLength
+  {
+    opnsense_skip: %w[OPN_SKIP opnsense opnsense], qbit_skip: %w[QBIT_SKIP qbit qbittorrent]
+  }.each do |key, (label, source, name)| # rubocop:disable Metrics/BlockLength
     [false, true].each do |initial|
       it "keeps startup #{label}=#{initial} in status and health until restart" do
         settings.set(key, initial)
@@ -1142,7 +1147,8 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         page = @client.get('/partials/status')
         expect(page.status).to eq(200)
         expect(page.body).to include('Saved synchronization settings require a restart')
-        expect(page.body.include?("skipped per the #{label} setting")).to eq(initial)
+        disabled = %r{<em>#{name}</em>[^\n]+</h4>\s*<blockquote>\s*disabled\s*</blockquote>}
+        expect(page.body.match?(disabled)).to eq(initial)
         health = status_api_get('/api/health')
         expect(health.status).to eq(initial ? 200 : 503)
         expect(JSON.parse(health.body).dig('health', source)).to eq(initial ? 'skipped' : 503)
@@ -1178,9 +1184,6 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     expect(page.status).to eq(200)
     expect(page['cache-control']).to include('no-store')
     expect(page.body).to include('class="menu-item active" href="/settings">settings</a>', '/css/settings.css')
-    %w[Application ProtonVPN Gluetun OPNsense qBittorrent Logging].each do |group|
-      expect(page.body).to include("<span>#{group}</span>")
-    end
     expect(page.body.scan('id="setting-card-').size).to eq(27)
     expect(card(page, :loop_freq)).to include('<strong>Default</strong>', 'type="number"', 'value="45"', 'min="1"')
     expect(card(page, :port_source)).to include('<select', 'value="proton" selected', 'value="gluetun"')
@@ -1298,8 +1301,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
   it 'groups every setting inside native collapsible sections that are initially closed' do
     page = @client.get('/settings')
     sections = page.body.scan(%r{<details\sclass="settings-section"([^>]*)>\s*
-                                 <summary\sclass="settings-section-summary">\s*<span>([^<]+)</span>
-                                 .*?</summary>(.*?)</details>}mx)
+                                 <summary\sclass="settings-section-summary">([^<]+)</summary>(.*?)</details>}mx)
     expected = {
       'Application' => %w[ui_mode loop_freq required_attempts port_source],
       'Browser sessions' => %w[web_session_idle_seconds web_session_max_age_seconds],
@@ -1316,7 +1318,6 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       expect(attributes).not_to include(' open')
       expect(content.scan(/id="setting-card-([^"]+)"/).flatten).to eq(expected.fetch(name))
     end
-    expect(page.body).to include('<span class="settings-section-count">(5)</span>')
   end
 
   it 'groups settings in named fieldsets with accessible inline editors without duplicate editable values' do
@@ -1386,7 +1387,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     entry = card(@client.get('/settings'), :qbit_addr)
 
-    expect(entry).to include('Managed by environment: QBIT_ADDR', 'override is also stored but is currently inactive',
+    expect(entry).to include('Managed by environment: QBIT_ADDR', 'Saved override is inactive.',
                              'value="http://environment-qbit:8080"', '/settings/qbit_addr/delete')
     expect(entry).not_to include('private-inactive-qbit')
   end
@@ -1500,7 +1501,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     SpecSettingsSecrets::CREDENTIALS.each_value { |name, _| ENV[name] = "env-private-#{name}" }
     page = @client.get('/settings')
     SpecSettingsSecrets::CREDENTIALS.each do |key, (name, _)|
-      expect(card(page, key)).to include("Managed by environment: #{name}", 'currently inactive',
+      expect(card(page, key)).to include("Managed by environment: #{name}", 'Saved override is inactive.',
                                          '>New credential</label>')
       field = card(page, key)[/<input id="setting-#{key}"[^>]*>/]
       expect(field).not_to include('value=', 'placeholder=')
