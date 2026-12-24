@@ -77,6 +77,8 @@ Docker checks process liveness with `GET /healthz` over container loopback. A su
 
 ### Updating qbop
 
+See the [v4.0.0 release notes](docs/releases/v4.0.0.md) for breaking changes and the upgrade checklist from v3.7.3.
+
 1. Back up your Compose file and data volume. Update any pinned release tag or digest and copy `cap_drop`, `security_opt`, `read_only`, `tmpfs`, and `stop_grace_period: 16m` from the sample into your Compose file.
 2. Before recreating qbop, check the existing data and log volumes or bind mounts. [Repair permissions](#existing-volume-permissions) if ownership differs from container UID/GID `1234:1234` or if the modes differ from `0700` for directories and `0600` for files. For example, 7B can leave directories at `0755` and the database and log at `0644`. Fresh Docker volumes receive the required ownership and modes from the image.
 3. Pull the image and recreate qbop with the same mounts. Schedule the first replacement outside a WireGuard import because the outgoing process still uses its previous shutdown behavior.
@@ -103,7 +105,7 @@ These repairs keep the SQLite database and any sidecars, session secret, setting
 ### Image tags
 
 - `latest` tracks the newest stable release.
-- `v3` tracks the newest 3.x release, `v3.7` tracks the newest 3.7.x patch, and a tag such as `v3.7.2` selects that release.
+- Major and minor tags track their release lines. For v4.0.0, those tags are `v4` and `v4.0`. The exact tag `v4.0.0` selects that release.
 - `main` and [branch tags](docs/image-publishing.md#development-branch-names) track development builds.
 - `build-<commit-sha12>-<run-id>-<attempt>` identifies an immutable, validated build.
 - Legacy `v2` and `sha-<commit-sha12>` tags remain available for older deployments.
@@ -163,7 +165,7 @@ If you cannot recover the original key, clear every saved integration credential
 
 Gluetun, OPNsense and qBittorrent accept HTTP(S) base URLs with private IP addresses, DNS names, bracketed IPv6 literals and reverse-proxy path prefixes. For example, `https://[fd00::5]:8443/proxy/qbit/` sends qBittorrent API requests under `/proxy/qbit/`. Use the dedicated credential settings and keep query strings, fragments and userinfo out of base URLs. qbop continues to ignore and mask legacy userinfo in `GLUETUN_ADDR`.
 
-HTTPS verifies the certificate chain and the hostname or IP address in the URL. Before upgrading, remove legacy `false` overrides of `GLUETUN_SSL_VERIFY`, `OPN_SSL_VERIFY` and `QBIT_SSL_VERIFY`, or set them to `true`. Check both ENV and saved Settings. HTTPS with an effective `false` fails configuration. An invalid or untrusted certificate fails the connection. Configure the final URL directly because qbop does not follow integration redirects or retry HTTPS requests over HTTP. Explicit `http://` URLs still work for internal deployments and carry credentials in plaintext.
+Certificate verification is mandatory for HTTPS integration URLs. qbop checks the certificate chain and the hostname or IP address in the URL. Before upgrading, remove legacy `false` overrides of `GLUETUN_SSL_VERIFY`, `OPN_SSL_VERIFY` and `QBIT_SSL_VERIFY`, or set them to `true`. Check both ENV and saved Settings. HTTPS with an effective `false` fails configuration. An invalid or untrusted certificate fails the connection. Configure the final URL directly because qbop does not follow integration redirects or retry HTTPS requests over HTTP. Explicit `http://` URLs remain supported and carry credentials in plaintext.
 
 For a private CA, add the issuing CA to the trust store available to qbop and make sure the server supplies its intermediate certificates. The certificate needs a subject alternative name for the DNS name or IP address in the configured URL. With Compose, mount a read-only PEM bundle readable by UID `1234` and set `SSL_CERT_FILE` for Ruby/OpenSSL. Include the public CA roots you need in that bundle because it replaces the default CA file for the whole qbop process, including GitHub release checks and OIDC. Recreate qbop after changing its environment or mounted bundle. [Ruby OpenSSL trust store documentation](https://docs.ruby-lang.org/en/master/OpenSSL/X509/Store.html)
 
