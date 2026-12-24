@@ -20,6 +20,8 @@ module Service
       opnsense_interface_addr: %i[opnsense_ssl_verify opnsense_alias_name opnsense_skip],
       qbit_addr: %i[qbit_ssl_verify qbit_skip]
     }.transform_values(&:freeze).freeze
+    TLS_KEYS = { gluetun_addr: :gluetun_ssl_verify, opnsense_interface_addr: :opnsense_ssl_verify,
+                 qbit_addr: :qbit_ssl_verify }.freeze
     LABELS = {
       gluetun_addr: 'GLUETUN_ADDR', opnsense_interface_addr: 'OPN_INTERFACE_ADDR', qbit_addr: 'QBIT_ADDR'
     }.freeze
@@ -74,9 +76,11 @@ module Service
       IntegrationUrl.parse(value, setting: LABELS.fetch(address), allow_userinfo: address == :gluetun_addr)
     end
 
-    def self.identity(address, value)
+    def self.identity(address, value, strict: false)
       Digest::SHA256.hexdigest(IntegrationUrl.destination(parse(address, value)))
     rescue IntegrationUrl::InvalidBaseUrl
+      raise if strict
+
       nil
     end
 

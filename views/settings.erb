@@ -13,12 +13,35 @@
 <div class="terminal-alert terminal-alert-error" role="alert"><%= h(@settings_error) %></div>
 <% end %>
 
+<% entries = @settings_sections.values.flatten %>
+<% running_unverified = entries.select { |entry| @running_tls_verification[entry.key] == false } %>
+<% disabled_tls = entries.select(&:tls_verification_disabled?) - running_unverified %>
+<% if disabled_tls.any? %>
+<p class="terminal-alert terminal-alert-error" role="alert">HTTPS certificate verification is configured off for <%= h(disabled_tls.map(&:label).join(', ')) %>. Attackers can impersonate these servers and intercept credentials.</p>
+<% end %>
+<% if running_unverified.any? %>
+<p class="terminal-alert terminal-alert-error" role="alert">The running worker uses unverified HTTPS for <%= h(running_unverified.map(&:label).join(', ')) %>. Attackers can impersonate these servers and intercept credentials.</p>
+<% end %>
+<% pending_verification = running_unverified.select { |entry| entry.value == true } %>
+<% if pending_verification.any? %>
+<p class="terminal-alert terminal-alert-error" role="alert">Restart qbop to enable HTTPS certificate verification for <%= h(pending_verification.map(&:label).join(', ')) %>.</p>
+<% end %>
+<% disabled_limits = entries.select { |entry| entry.session_limit? && entry.value.zero? } %>
+<% if disabled_limits.size == 2 %>
+<p class="terminal-alert terminal-alert-error" role="alert">Both browser session limits are configured off. Browser sessions have no automatic expiration after these settings take effect.</p>
+<% elsif disabled_limits.any? %>
+<p class="terminal-alert terminal-alert-error" role="alert"><%= h(disabled_limits.first.label) %> is configured off.</p>
+<% end %>
+
 <% @settings_sections.each do |section, entries| %>
 <details class="settings-section">
   <summary class="settings-section-summary">
     <span><%= h(section) %></span>
     <span class="settings-section-count">(<%= entries.size %>)</span>
   </summary>
+  <% if section == 'Browser sessions' %>
+  <p>When both limits are enabled, the idle limit must be at most the maximum age.</p>
+  <% end %>
   <% entries.each do |entry| %>
   <fieldset class="setting-card form-group" id="setting-card-<%= entry.key %>">
     <legend><%= h(entry.label) %></legend>
@@ -31,6 +54,9 @@
       <% if entry.restart_required? %><span class="setting-restart"><span aria-hidden="true"> · </span>Restart required</span><% end %>
     </p>
     <p class="setting-description" id="setting-help-<%= entry.key %>"><%= h(entry.description) %></p>
+    <% if @running_tls_verification.key?(entry.key) %>
+    <p class="setting-note">Configured verification is <strong><%= entry.value ? 'enabled' : 'disabled' %></strong>. Running worker verification is <strong><%= @running_tls_verification[entry.key] ? 'enabled' : 'disabled' %></strong>.</p>
+    <% end %>
     <% if entry.environment_override? && entry.database_value_present? %>
     <p class="setting-note">A qbop override is also stored but is currently inactive.</p>
     <% end %>

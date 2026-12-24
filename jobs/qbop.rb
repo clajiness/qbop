@@ -30,6 +30,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
       result = prepare_worker
       result = supervise_polls if result == :ready
     ensure
+      Service::IntegrationSynchronization.stop(@integration_snapshots)
       health.worker = :stopped unless result == :configuration_error
       WORKER_LOCK.unlock
     end
@@ -166,11 +167,18 @@ class Qbop # rubocop:disable Metrics/ClassLength
     @logger = @helpers.logger_instance
     @opnsense = @qbit = nil
     @downstream = DOWNSTREAM.transform_values { Downstream.new }
-    @integration_snapshots = Service::IntegrationSynchronization.capture { initialize_integrations }
+    capture_integrations
     @port_data = Source[name: port_source_name] || Source.find_or_create(name: port_source_name).tap(&:seed_tables)
     @opnsense_data = Source[name: 'opnsense']
     @qbit_data = Source[name: 'qbit']
     Service::SynchronizationConfiguration.capture(@config)
+  end
+
+  def capture_integrations
+    @integration_snapshots = Service::IntegrationSynchronization.capture { initialize_integrations }
+    return unless @port_source && @config[:port_source] == 'gluetun'
+
+    Service::IntegrationSynchronization.record_https_verification(:gluetun_addr, @integration_snapshots, @config)
   end
 
   def initialize_integrations
@@ -206,7 +214,10 @@ class Qbop # rubocop:disable Metrics/ClassLength
     target = @downstream.fetch(address)
     return if lifecycle.stopping? || (target.retry_at && monotonic_now < target.retry_at)
 
-    yield downstream_config(address, target)
+    config = downstream_config(address, target)
+    yield(config).tap do
+      Service::IntegrationSynchronization.record_https_verification(address, @integration_snapshots, config)
+    end
   rescue StandardError => e
     defer_downstream_initialization(target, label, e)
   end

@@ -73,7 +73,8 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
   let(:worker_health) { Service::SynchronizationHealth.new }
 
   around do |example|
-    names = %w[WEB_AUTH_ENABLED LOCAL_LOGIN_ENABLED OIDC_ENABLED OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET
+    names = %w[WEB_AUTH_ENABLED WEB_SESSION_IDLE_SECONDS WEB_SESSION_MAX_AGE_SECONDS
+               LOCAL_LOGIN_ENABLED OIDC_ENABLED OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET
                OIDC_PUBLIC_URL OIDC_AUTO_REDIRECT]
     original = names.to_h { |name| [name, ENV[name]] }
     names.each { |name| ENV.delete(name) }
@@ -227,6 +228,10 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     end
   end
 
+  def settings_rows
+    Setting.exclude(name: Framework::ActiveSessions::POLICY_SETTING)
+  end
+
   def card(response, key)
     response.body[%r{<fieldset class="setting-card[^"]*" id="setting-card-#{Regexp.escape(key.to_s)}">.*?</fieldset>}m]
   end
@@ -294,7 +299,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     expect_settings_redirect(response)
     expect(@client.get('/settings').body).to include('Confirm the integration destination')
-    expect(Setting.count).to eq(0)
+    expect(settings_rows).to be_empty
   end
 
   it 'activates a validated destination without clearing saved credentials first' do
@@ -312,10 +317,94 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     expect_settings_redirect(response)
     expect(probe).to have_been_requested.once
-    expect(settings.previous_integrations).to eq([:qbit_addr])
+    expect(settings.previous_integrations).to eq(qbit_addr: 'https')
     page = @client.get('/settings')
     expect(page.body).to include('Integration destination confirmed')
     expect(page.body).not_to include('synthetic-replacement-key', 'synthetic-original-key', 'enc:v1:')
+    expect(page.body).to include('The restore probe verifies the HTTPS certificate and hostname.')
+  end
+
+  it 'warns when a restore probe uses the current TLS opt-out and rejects stale verification confirmation' do
+    settings.set(:qbit_addr, 'https://old-qbit.test')
+    settings.set(:qbit_api_key, 'synthetic-old-key')
+    candidate = 'https://new-qbit.test'
+    stub_request(:get, "#{candidate}/api/v2/app/preferences").to_return(body: '{"listen_port":51820}')
+    Service::IntegrationMigration.new(settings).migrate(:qbit_addr, revision: settings.integration_revision(:qbit_addr),
+                                                                    url: candidate, credentials: {}, reuse: true)
+    path = '/settings/integrations/qbit_addr'
+    page = @client.get('/settings')
+
+    ENV['QBIT_SSL_VERIFY'] = 'false'
+    unchecked = @client.get('/settings')
+    expect(unchecked.body).to include('The restore probe uses unverified HTTPS.')
+    expect(unchecked.body).not_to include('The restore probe verifies the HTTPS certificate and hostname.')
+
+    old_probe = stub_request(:get, 'https://old-qbit.test/api/v2/app/preferences')
+    response = @client.post(path, action: 'restore', confirm_destination: 'yes', _csrf: token(page, path),
+                                  destination_revision: form_revision(page, path))
+    expect_settings_redirect(response)
+    expect(@client.get('/settings').body).to include('Integration settings changed')
+    expect(old_probe).not_to have_been_requested
+  end
+
+  it 'keeps the running worker TLS warning and legacy API flag until restart enables verification' do
+    settings.set(:port_source, 'gluetun')
+    settings.set(:gluetun_addr, 'https://gluetun.test')
+    settings.set(:gluetun_ssl_verify, false)
+    %i[opnsense_skip qbit_skip].each { |key| settings.set(key, true) }
+    source_request = stub_request(:get, 'https://gluetun.test/v1/portforward').to_return(body: '{"port":51820}')
+    job = start_synchronization
+
+    expect_settings_redirect(save(:gluetun_ssl_verify, 'true'))
+    job.send(:run_loop_iteration)
+    expect(source_request).to have_been_requested.once
+    page = @client.get('/settings')
+    expect(page.body).to include('The running worker uses unverified HTTPS for GLUETUN_SSL_VERIFY',
+                                 'Restart qbop to enable HTTPS certificate verification for GLUETUN_SSL_VERIFY')
+    expect(card(page, :gluetun_ssl_verify)).to include('Configured verification is <strong>enabled</strong>',
+                                                       'Running worker verification is <strong>disabled</strong>')
+    expect_about_gluetun_tls(configured: true, running: false)
+
+    start_synchronization
+    expect(@client.get('/settings').body).not_to include('The running worker uses unverified HTTPS')
+    expect_about_gluetun_tls(configured: true, running: true)
+
+    settings.set(:port_source, 'proton')
+    start_synchronization
+    expect_about_gluetun_tls(configured: true, running: nil)
+  end
+
+  it 'reports the configured TLS opt-out before restart and warns when the restarted worker uses it' do
+    settings.set(:port_source, 'gluetun')
+    settings.set(:gluetun_addr, 'https://gluetun.test')
+    settings.set(:gluetun_ssl_verify, true)
+    %i[opnsense_skip qbit_skip].each { |key| settings.set(key, true) }
+    source_request = stub_request(:get, 'https://gluetun.test/v1/portforward').to_return(body: '{"port":51820}')
+    job = start_synchronization
+    expect_about_gluetun_tls(configured: true, running: true)
+
+    expect_settings_redirect(save(:gluetun_ssl_verify, 'false'))
+    job.send(:run_loop_iteration)
+    page = @client.get('/settings')
+    expect(page.body).to include('HTTPS certificate verification is configured off for GLUETUN_SSL_VERIFY')
+    expect(page.body).not_to include('The running worker uses unverified HTTPS')
+    expect(card(page, :gluetun_ssl_verify)).to include('Configured verification is <strong>disabled</strong>',
+                                                       'Running worker verification is <strong>enabled</strong>')
+    expect_about_gluetun_tls(configured: false, running: true)
+
+    start_synchronization.send(:run_loop_iteration)
+    expect(source_request).to have_been_requested.twice
+    page = @client.get('/settings')
+    expect(page.body).to include('The running worker uses unverified HTTPS for GLUETUN_SSL_VERIFY')
+    expect(card(page, :gluetun_ssl_verify)).to include('Running worker verification is <strong>disabled</strong>')
+    expect_about_gluetun_tls(configured: false, running: false)
+  end
+
+  def expect_about_gluetun_tls(configured:, running:)
+    about = JSON.parse(status_api_get('/api/about').body)
+    flag = 'gluetun_ssl_verify'
+    expect(about.dig('tls_verification', flag)).to eq('configured' => configured, 'running' => running)
+    expect(about.dig('env_variables', flag)).to eq(running.nil? ? configured : running)
   end
 
   context 'with a running synchronization job' do # rubocop:disable Metrics/BlockLength
@@ -565,7 +654,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     def expect_historical_opnsense_record
       page = @client.get('/partials/status')
-      expect(page.body).to include('opnsense (all destinations and aliases): 0d, 12h, 0m, 0s')
+      expect(page.body).to include('opnsense: 0d, 12h, 0m, 0s<br>')
       stats = JSON.parse(status_api_get('/api/stats').body)
       expect(stats.dig('records', 'longest_time_on_same_port', 'opnsense')).to be(opnsense_record)
     end
@@ -688,7 +777,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     page = @client.get('/settings')
 
     expect(page.status).to eq(200)
-    expect(page.body.scan('id="setting-card-').size).to eq(25)
+    expect(page.body.scan('id="setting-card-').size).to eq(27)
     expect(output.string.lines.count { |line| line.match?(/SELECT.*FROM [`"\[]?settings/i) }).to eq(5)
   ensure
     DB.loggers.delete(logger)
@@ -1077,13 +1166,13 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       expect(response.status).to eq(302)
       expect(URI(response['location']).path).to eq('/login')
     end
-    expect(Setting.count).to eq(0)
+    expect(settings_rows).to be_empty
     DB[:account_password_hashes].delete
     DB[:accounts].delete
     expect(URI(anonymous.get('/settings')['location']).path).to eq('/setup')
   end
 
-  it 'renders authenticated settings, navigation and six groups without importing rows or exposing auth settings' do
+  it 'renders authenticated settings and exposes only the browser session limits from authentication settings' do
     page = @client.get('/settings')
 
     expect(page.status).to eq(200)
@@ -1092,15 +1181,118 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     %w[Application ProtonVPN Gluetun OPNsense qBittorrent Logging].each do |group|
       expect(page.body).to include("<span>#{group}</span>")
     end
-    expect(page.body.scan('id="setting-card-').size).to eq(25)
+    expect(page.body.scan('id="setting-card-').size).to eq(27)
     expect(card(page, :loop_freq)).to include('<strong>Default</strong>', 'type="number"', 'value="45"', 'min="1"')
     expect(card(page, :port_source)).to include('<select', 'value="proton" selected', 'value="gluetun"')
     expect(card(page, :qbit_skip)).to include('<select', 'value="true"', 'value="false" selected')
     expect(card(page, :qbit_addr)).to include('Not configured', 'type="url"')
     expect(page.body).not_to include('WEB_AUTH_ENABLED', 'LOCAL_LOGIN_ENABLED', 'OIDC_',
                                      '/settings/opn_proton_alias_name')
-    expect(Setting.count).to eq(0)
+    expect(settings_rows).to be_empty
     expect(File.exist?(key_path)).to be(false)
+  end
+
+  it 'saves and clears both session limits with restart notices and explicit disabled states' do
+    idle = :web_session_idle_seconds
+    max_age = :web_session_max_age_seconds
+    page = @client.get('/settings')
+    expect(card(page, idle)).to include('Default', 'value="1800"', 'min="0"', 'Restart required', 'inactivity')
+    expect(card(page, max_age)).to include('Default', 'value="43200"', 'min="0"', 'even during activity')
+
+    expect_settings_redirect(save(idle, '0'))
+    page = @client.get('/settings')
+    expect(page.body).to include('WEB_SESSION_IDLE_SECONDS is configured off',
+                                 'Restart qbop to apply this change to browser sessions.')
+    expect(card(page, idle)).to include('Configured in qbop', 'value="0"')
+    expect_settings_redirect(save(max_age, '0'))
+    expect(Service::Settings.new.session_limits).to eq([0, 0])
+    expect(@client.get('/settings').body).to include('Both browser session limits are configured off')
+
+    expect_settings_redirect(clear(idle))
+    expect_settings_redirect(clear(max_age))
+    expect(Service::Settings.new.session_limits).to eq([1800, 43_200])
+  end
+
+  it 'rejects invalid session writes and clears that would leave an invalid combination' do
+    idle = :web_session_idle_seconds
+    max_age = :web_session_max_age_seconds
+    %w[-1 1.5 invalid].each do |value|
+      expect_settings_redirect(save(idle, value))
+      expect(@client.get('/settings').body).to include('WEB_SESSION_IDLE_SECONDS must be a complete integer')
+    end
+    expect_settings_redirect(save(max_age, '120'))
+    expect(@client.get('/settings').body).to include('WEB_SESSION_IDLE_SECONDS must not exceed')
+    expect(Setting[name: max_age.to_s]).to be_nil
+
+    expect_settings_redirect(save(idle, '120'))
+    expect_settings_redirect(save(max_age, '120'))
+    expect_settings_redirect(clear(idle))
+    expect(@client.get('/settings').body).to include('WEB_SESSION_IDLE_SECONDS must not exceed')
+    expect(Service::Settings.new.session_limits).to eq([120, 120])
+  end
+
+  it 'recovers from an invalid ENV fallback and moves the idle limit while keeping the pair valid' do
+    app_secret = File.join(File.dirname(key_path), 'session_secret.txt')
+    ENV['WEB_SESSION_IDLE_SECONDS'] = '120'
+    settings.set(:web_session_max_age_seconds, 120)
+    Framework::Application.build(session_secret_path: app_secret)
+
+    ENV.delete('WEB_SESSION_IDLE_SECONDS')
+    expect { Framework::Application.build(session_secret_path: app_secret) }
+      .to raise_error(Service::Settings::ValidationError, /must not exceed/)
+    ENV['WEB_SESSION_IDLE_SECONDS'] = '120'
+    Framework::Application.build(session_secret_path: app_secret)
+
+    expect_settings_redirect(save(:web_session_max_age_seconds, '1800'))
+    ENV.delete('WEB_SESSION_IDLE_SECONDS')
+    Framework::Application.build(session_secret_path: app_secret)
+    expect(Service::Settings.new.session_limits).to eq([1800, 1800])
+
+    expect_settings_redirect(save(:web_session_idle_seconds, '120'))
+    expect_settings_redirect(save(:web_session_max_age_seconds, '120'))
+    Framework::Application.build(session_secret_path: app_secret)
+    expect(Service::Settings.new.session_limits).to eq([120, 120])
+  end
+
+  it 'honors zero from ENV, locks both managed controls, and clears inactive saved values' do
+    idle = :web_session_idle_seconds
+    max_age = :web_session_max_age_seconds
+    settings.set(idle, 120)
+    settings.set(max_age, 120)
+    ENV.update('WEB_SESSION_IDLE_SECONDS' => '0', 'WEB_SESSION_MAX_AGE_SECONDS' => '60')
+    page = @client.get('/settings')
+    expect(card(page, idle)).to include('Managed by environment: WEB_SESSION_IDLE_SECONDS', 'value="0"', ' disabled')
+    expect(card(page, max_age)).to include('Managed by environment: WEB_SESSION_MAX_AGE_SECONDS',
+                                           'value="60"', ' disabled')
+
+    expect_settings_redirect(save(idle, '15'))
+    expect(@client.get('/settings').body).to include('WEB_SESSION_IDLE_SECONDS is managed by environment')
+    expect(Setting[name: idle.to_s].value).to eq('120')
+    expect_settings_redirect(clear(max_age))
+    expect(Setting[name: max_age.to_s]).to be_nil
+    expect(Service::Settings.new.session_limits).to eq([0, 60])
+  end
+
+  { gluetun_ssl_verify: 'GLUETUN_SSL_VERIFY', opnsense_ssl_verify: 'OPN_SSL_VERIFY',
+    qbit_ssl_verify: 'QBIT_SSL_VERIFY' }.each do |key, name|
+    it "warns visibly when #{name} is disabled in Settings or ENV" do
+      expect(card(@client.get('/settings'), key)).to include('value="true" selected')
+      expect_settings_redirect(save(key, 'false'))
+      page = @client.get('/settings')
+      expect(page.body).to include("HTTPS certificate verification is configured off for #{name}")
+      warning_position = page.body.index('HTTPS certificate verification is configured off')
+      expect(warning_position).to be < page.body.index('<details class="settings-section"')
+      expect(card(page, key)).to include('value="false" selected')
+
+      ENV[name] = 'true'
+      expect(@client.get('/settings').body).not_to include('HTTPS certificate verification is configured off')
+      ENV[name] = 'false'
+      expect(@client.get('/settings').body).to include("HTTPS certificate verification is configured off for #{name}")
+
+      ENV.delete(name)
+      expect_settings_redirect(save(key, 'true'))
+      expect(@client.get('/settings').body).not_to include('HTTPS certificate verification is configured off')
+    end
   end
 
   it 'groups every setting inside native collapsible sections that are initially closed' do
@@ -1110,6 +1302,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
                                  .*?</summary>(.*?)</details>}mx)
     expected = {
       'Application' => %w[ui_mode loop_freq required_attempts port_source],
+      'Browser sessions' => %w[web_session_idle_seconds web_session_max_age_seconds],
       'ProtonVPN' => %w[proton_gateway],
       'Gluetun' => %w[gluetun_addr gluetun_api_key gluetun_user gluetun_pass gluetun_ssl_verify],
       'OPNsense' => %w[opnsense_skip opnsense_interface_addr opnsense_api_key opnsense_api_secret
@@ -1229,7 +1422,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     response = save(:loop_freq, submitted)
 
     expect_settings_redirect(response)
-    expect(Setting.count).to eq(0)
+    expect(settings_rows).to be_empty
     expect(@client.get('/settings').body).to include('LOOP_FREQ must be a complete integer greater than 0.')
     expect(@client.session.inspect).not_to include(submitted, 'invalid-private-input')
     expect(@client.access_log.string).not_to include(submitted, 'invalid-private-input')
@@ -1244,7 +1437,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       expect(response.status).to eq(404)
       expect(response.body).to eq('Setting not found.')
       expect(response['cache-control']).to include('no-store')
-      expect(Setting.count).to eq(0)
+      expect(settings_rows).to be_empty
     end
   end
 
@@ -1380,7 +1573,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     expect(Service::Settings.new.value(:qbit_pass)).to eq('database-private-password')
     expect(File.read(key_path)).to eq(key_material)
     expect_settings_redirect(clear(:qbit_pass))
-    expect(Setting.select_map(:name)).to eq(['integration_destination_gluetun_addr'])
+    expect(settings_rows.select_map(:name)).to eq(['integration_destination_gluetun_addr'])
     expect(File.read(key_path)).to eq(key_material)
   end
 

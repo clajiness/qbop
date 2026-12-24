@@ -129,6 +129,34 @@ RSpec.describe Service::IntegrationMigration do # rubocop:disable Metrics/BlockL
     expect(old.requests.pop(true)[:headers]['authorization']).to eq('Bearer old-synthetic-key')
   end
 
+  it 'migrates and restores HTTPS destinations with verification opted out while requiring confirmation' do
+    old = 'https://old-qbit.test/old'
+    candidate = 'https://candidate-qbit.test/new'
+    configure_qbit(old)
+    settings.set(:qbit_ssl_verify, false)
+    candidate_probe = stub_request(:get, "#{candidate}/api/v2/app/preferences")
+                      .with(headers: { 'Authorization' => 'Bearer env-synthetic-key' })
+                      .to_return(body: '{"listen_port":51821}')
+    old_probe = stub_request(:get, "#{old}/api/v2/app/preferences")
+                .with(headers: { 'Authorization' => 'Bearer old-synthetic-key' })
+                .to_return(body: '{"listen_port":51820}')
+    ENV.update('QBIT_ADDR' => candidate, 'QBIT_API_KEY' => 'env-synthetic-key')
+
+    expect { settings.integration_connection(qbit_key) }.to raise_error(Service::IntegrationError, /confirmation/)
+    expect { migrate_qbit('', credentials: {}) }.to raise_error(Service::Settings::ValidationError, /Confirm the ENV/)
+    expect(candidate_probe).not_to have_been_requested
+
+    migrate_qbit('', credentials: {}, reuse: true)
+    expect(candidate_probe).to have_been_requested.once
+    expect(settings.integration_connection(qbit_key).first[:qbit_ssl_verify]).to be(false)
+
+    ENV.delete('QBIT_ADDR')
+    ENV.delete('QBIT_API_KEY')
+    migrate_qbit('', restore: true)
+    expect(old_probe).to have_been_requested.once
+    expect(settings.integration_connection(qbit_key).first.values_at(:qbit_addr, :qbit_ssl_verify)).to eq([old, false])
+  end
+
   it 'confirms a changed ENV address and ENV credentials without removing them or rewriting saved values' do
     old = fixture { [200, {}, '{"listen_port":51820}'] }
     candidate = fixture { [200, {}, '{"listen_port":51821}'] }

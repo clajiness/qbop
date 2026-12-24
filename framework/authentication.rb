@@ -14,7 +14,8 @@ module Framework
     OIDC_FAILURE_MESSAGE = OidcAuthentication::FAILURE_MESSAGE
 
     def self.new(app, config: AuthenticationConfig.new, session_secret: nil)
-      authentication = roda_app(config, session_secret).new(app)
+      sessions = ActiveSessions.load(apply: config.web_auth_enabled?)
+      authentication = roda_app(config, session_secret, sessions:).new(app)
       ->(env) { authenticate(authentication, env) }
     end
 
@@ -60,15 +61,17 @@ module Framework
     private_class_method :htmx_login_redirect
 
     def self.rodauth(config: AuthenticationConfig.new, session_secret: nil)
-      roda_app(config, session_secret).rodauth
+      # Internal requests can revoke sessions and never issue or validate a browser cookie.
+      roda_app(config, session_secret, sessions: ActiveSessions.new(0, 0)).rodauth
     end
 
-    def self.roda_app(config, session_secret)
+    def self.roda_app(config, session_secret, sessions:)
       require_oidc_features if config.oidc_active?
 
       app = Class.new(Roda)
       app.plugin :middleware
-      configure_rodauth(app, config, session_secret || SessionSecret.load_or_create('data/session_secret.txt'))
+      session_secret ||= SessionSecret.load_or_create('data/session_secret.txt')
+      configure_rodauth(app, config, sessions, session_secret)
       app.plugin :route_csrf, csrf_failure: :empty_403 # rubocop:disable Naming/VariableNumber
       configure_routes(app, config)
       app
@@ -82,8 +85,7 @@ module Framework
     end
     private_class_method :require_oidc_features
 
-    def self.configure_rodauth(app, config, session_secret)
-      sessions = ActiveSessions.new
+    def self.configure_rodauth(app, config, sessions, session_secret)
       app.plugin :rodauth do
         RodauthConfiguration.configure(self, config, sessions, session_secret)
         OidcAuthentication.configure(self, config) if config.oidc_active?

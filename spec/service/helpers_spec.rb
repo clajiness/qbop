@@ -18,6 +18,8 @@ HELPERS_SPEC_ENV_KEYS = %w[
   GLUETUN_USER
   GLUETUN_PASS
   GLUETUN_SSL_VERIFY
+  WEB_SESSION_IDLE_SECONDS
+  WEB_SESSION_MAX_AGE_SECONDS
   PROTON_GATEWAY
   OPN_SKIP
   OPN_INTERFACE_ADDR
@@ -73,7 +75,8 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
         opnsense_api_key: nil, opnsense_api_secret: nil, opnsense_alias_name: nil,
         opnsense_ssl_verify: true, qbit_skip: 'false', qbit_addr: nil, qbit_api_key: nil,
         qbit_user: nil, qbit_pass: nil, qbit_ssl_verify: true, log_lines: 50, log_reverse: 'false',
-        log_to_stdout: 'false', web_auth_enabled: 'true'
+        log_to_stdout: 'false', web_auth_enabled: 'true',
+        web_session_idle_seconds: 1800, web_session_max_age_seconds: 43_200
       )
       expect(Setting.count).to eq(0)
     end

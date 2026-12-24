@@ -26,6 +26,7 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
     initialize_database unless @database
     clear_tables
     Service::SynchronizationConfiguration.reset if defined?(Service::SynchronizationConfiguration)
+    Service::IntegrationSynchronization.stop if defined?(Service::IntegrationSynchronization)
   end
 
   def self.with_file_database(path)

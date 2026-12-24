@@ -152,7 +152,8 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
   around do |example|
     keys = %w[
-      WEB_AUTH_ENABLED BASIC_AUTH_ENABLED BASIC_AUTH_USER BASIC_AUTH_PASS
+      WEB_AUTH_ENABLED WEB_SESSION_IDLE_SECONDS WEB_SESSION_MAX_AGE_SECONDS
+      BASIC_AUTH_ENABLED BASIC_AUTH_USER BASIC_AUTH_PASS
       OIDC_ENABLED OIDC_AUTO_REDIRECT LOCAL_LOGIN_ENABLED OIDC_ISSUER
       OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_PUBLIC_URL OPN_SKIP CSP_MODE
     ]
@@ -589,6 +590,50 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(DB[:account_active_session_keys]).to be_empty
   end
 
+  %i[last_use created_at].each do |expiration_column|
+    it "keeps #{expiration_column} expiry and revocation in force after restarting with both limits disabled" do
+      create_account
+      Dir.mktmpdir do |dir|
+        secret = File.join(dir, 'session_secret.txt')
+        browser_app = described_class.build(session_secret_path: secret)
+        sessions = DB[:account_active_session_keys]
+        expired = login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';').first
+        expired_id = sessions.get(:session_id)
+        revoked = login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';').first
+        sessions.exclude(session_id: expired_id).delete
+        live = login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';').first
+        sessions.where(session_id: expired_id).update(expiration_column => '2000-01-01 00:00:00')
+
+        settings = Service::Settings.new
+        Service::Settings::SESSION_LIMIT_KEYS.each { |key| settings.set(key, 0) }
+        before_restart = Rack::MockRequest.new(browser_app).get('/account', 'HTTP_COOKIE' => expired)
+        expect(redirect_path(before_restart)).to eq('/login')
+        expect(sessions.count).to eq(2)
+
+        restarted = Rack::MockRequest.new(described_class.build(session_secret_path: secret))
+        [expired, revoked].each do |cookie|
+          expect(redirect_path(restarted.get('/account', 'HTTP_COOKIE' => cookie))).to eq('/login')
+        end
+        expect(sessions.update(expiration_column => '2000-01-01 00:00:00')).to eq(1)
+        expect(restarted.get('/account', 'HTTP_COOKIE' => live).status).to eq(200)
+      end
+    end
+  end
+
+  it 'requires sign-in when existing active rows have no previous session policy' do
+    create_account
+    Dir.mktmpdir do |dir|
+      secret = File.join(dir, 'session_secret.txt')
+      browser_app = described_class.build(session_secret_path: secret)
+      cookie = login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';').first
+      Setting.where(name: Framework::ActiveSessions::POLICY_SETTING).delete
+
+      restarted = Rack::MockRequest.new(described_class.build(session_secret_path: secret))
+      expect(redirect_path(restarted.get('/account', 'HTTP_COOKIE' => cookie))).to eq('/login')
+      expect(DB[:account_active_session_keys]).to be_empty
+    end
+  end
+
   it 'denies a pre-upgrade browser cookie without a native active session' do
     create_account
     Dir.mktmpdir do |dir|
@@ -645,21 +690,31 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     end
   end
 
-  it 'revokes only the signed-out browser and revokes other browsers on password change' do
-    create_account
-    browser_app = app
-    current, other = Array.new(2) { ApplicationSessionClient.new(browser_app) }
-    [current, other].each { |client| login(client) }
-    expect(DB[:account_active_session_keys].count).to eq(2)
-    other.post('/logout', _csrf: csrf_token(other.get('/logout')))
-    expect(DB[:account_active_session_keys].count).to eq(1)
-    expect(current.get('/account').status).to eq(200)
+  { 'enabled' => nil, 'disabled' => '0' }.each do |expiration, limit|
+    it "revokes signed-out and password-change sessions with expiration #{expiration}" do
+      ENV.update('WEB_SESSION_IDLE_SECONDS' => limit, 'WEB_SESSION_MAX_AGE_SECONDS' => limit)
+      create_account
+      browser_app = app
+      current, other = Array.new(2) { ApplicationSessionClient.new(browser_app) }
+      [current, other].each { |client| login(client) }
+      sessions = DB[:account_active_session_keys]
+      expect(sessions.count).to eq(2)
+      if limit
+        old = Sequel.lit("datetime(CURRENT_TIMESTAMP, '-1 day')")
+        sessions.update(created_at: old, last_use: old)
+        expect(current.get('/partials/status').status).to eq(200)
+        expect(other.get('/account').status).to eq(200)
+      end
+      other.post('/logout', _csrf: csrf_token(other.get('/logout')))
+      expect(DB[:account_active_session_keys].count).to eq(1)
+      expect(current.get('/account').status).to eq(200)
 
-    login(other)
-    expect(change_password(current, current.get('/account')).status).to eq(302)
-    expect(DB[:account_active_session_keys].count).to eq(1)
-    expect(current.get('/account').status).to eq(200)
-    expect(redirect_path(other.get('/account'))).to eq('/login')
+      login(other)
+      expect(change_password(current, current.get('/account')).status).to eq(302)
+      expect(DB[:account_active_session_keys].count).to eq(1)
+      expect(current.get('/account').status).to eq(200)
+      expect(redirect_path(other.get('/account'))).to eq('/login')
+    end
   end
 
   it 'redirects unauthenticated HTMX requests without a swappable login body or API-key access' do
@@ -1159,7 +1214,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
       'api reference', '/api/health', 'Authorization: Bearer &lt;api-key&gt;', 'href="/api-keys"',
       'POST</strong> <code>/api/tools/pubkey</code>', 'protonvpn', 'opnsense', 'qbittorrent', 'wireguard', 'ruby',
       'acknowledged reconfigure and matching saved alias readback', 'the running firewall port is unknown',
-      'historical maximum in seconds across all opnsense destinations and aliases'
+      'is the historical maximum in seconds. qbop retains this record across opnsense destination and alias changes.'
     )
     expect(docs_page.body).not_to include(
       'action="/api-keys"', 'action="/api-docs/keys"',

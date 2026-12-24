@@ -8,7 +8,7 @@ module Service
     class ConfigurationChanged < IntegrationError; end
 
     OPNSENSE = :opnsense_interface_addr
-    Snapshot = Struct.new(:revision, :stale)
+    Snapshot = Struct.new(:revision, :stale, :https_verification)
     HEALTH_CHECK = { OPNSENSE => :opnsense, qbit_addr: :qbit, gluetun_addr: :source }.freeze
     private_constant :Snapshot, :HEALTH_CHECK
 
@@ -20,6 +20,29 @@ module Service
       @configuration_lock.synchronize do
         config = yield
         @running = @locks.to_h { |address, _lock| [address, Snapshot.new(revision(address, config), false)] }
+      end
+    end
+
+    def self.stop(snapshots = @running)
+      @configuration_lock.synchronize { @running = {} if @running.equal?(snapshots) }
+    end
+
+    # Publish only the non-secret TLS mode after the worker builds an HTTPS client.
+    def self.record_https_verification(address, snapshots, config)
+      return unless IntegrationDestinations.parse(address, config[address]).scheme == 'https'
+
+      key = IntegrationDestinations::TLS_KEYS.fetch(address)
+      @configuration_lock.synchronize { snapshots.fetch(address).https_verification = config[key] != false }
+    rescue IntegrationUrl::InvalidBaseUrl
+      nil
+    end
+
+    def self.running_tls_verification
+      @configuration_lock.synchronize do
+        IntegrationDestinations::TLS_KEYS.each_with_object({}) do |(address, key), modes|
+          snapshot = @running[address]
+          modes[key] = snapshot.https_verification if snapshot && !snapshot.stale && !snapshot.https_verification.nil?
+        end
       end
     end
 

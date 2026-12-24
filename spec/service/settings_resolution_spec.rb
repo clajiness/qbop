@@ -18,14 +18,14 @@ RSpec.describe 'Additional settings resolution' do # rubocop:disable Metrics/Blo
     log_reverse: ['LOG_REVERSE', 'false', 'true', 'true', true],
     log_to_stdout: ['LOG_TO_STDOUT', 'false', 'true', 'true', true],
     gluetun_addr: ['GLUETUN_ADDR', 'http://gluetun:8000', 'https://gluetun/control', 'https://gluetun/control', false],
-    gluetun_ssl_verify: ['GLUETUN_SSL_VERIFY', true, 'true', true, false],
+    gluetun_ssl_verify: ['GLUETUN_SSL_VERIFY', true, 'false', false, false],
     opnsense_skip: ['OPN_SKIP', 'false', 'true', 'true', true],
     opnsense_interface_addr: ['OPN_INTERFACE_ADDR', nil, 'https://firewall/', 'https://firewall/', true],
     opnsense_alias_name: ['OPN_ALIAS_NAME', nil, 'stored_alias', 'stored_alias', false],
-    opnsense_ssl_verify: ['OPN_SSL_VERIFY', true, 'true', true, false],
+    opnsense_ssl_verify: ['OPN_SSL_VERIFY', true, 'false', false, false],
     qbit_skip: ['QBIT_SKIP', 'false', 'true', 'true', true],
     qbit_addr: ['QBIT_ADDR', nil, 'http://qbit:8080/', 'http://qbit:8080/', true],
-    qbit_ssl_verify: ['QBIT_SSL_VERIFY', true, 'true', true, false]
+    qbit_ssl_verify: ['QBIT_SSL_VERIFY', true, 'false', false, false]
   }.each do |key, (environment_name, default, input, resolved, preserve_blank)|
     it "resolves #{key} defaults without creating rows and preserves legacy blank behavior" do
       expect(settings.resolve(key).to_h).to eq(
@@ -61,6 +61,28 @@ RSpec.describe 'Additional settings resolution' do # rubocop:disable Metrics/Blo
     end
   end
   # rubocop:enable Metrics/BlockLength
+
+  it 'resolves default, saved and authoritative ENV browser session limits together' do
+    expect(settings.session_limits).to eq([1800, 43_200])
+    settings.set(:web_session_idle_seconds, 120)
+    settings.set(:web_session_max_age_seconds, 0)
+    expect(settings.session_limits).to eq([120, 0])
+
+    environment.update('WEB_SESSION_IDLE_SECONDS' => '0', 'WEB_SESSION_MAX_AGE_SECONDS' => '60')
+    expect(settings.session_limits).to eq([0, 60])
+
+    environment['WEB_SESSION_IDLE_SECONDS'] = '120'
+    expect { settings.session_limits }.to raise_error(Service::Settings::ValidationError, /must not exceed/)
+  end
+
+  %w[WEB_SESSION_IDLE_SECONDS WEB_SESSION_MAX_AGE_SECONDS].each do |name|
+    it "rejects invalid #{name} ENV values" do
+      ['', 'garbage', '-1', '1.5', '0x10', '3_600', '2147483648'].each do |value|
+        environment[name] = value
+        expect { settings.session_limits }.to raise_error(Service::Settings::ValidationError, /#{name}/)
+      end
+    end
+  end
 
   describe 'effective OPNsense alias' do # rubocop:disable Metrics/BlockLength
     before { settings.set(:opnsense_alias_name, 'stored_alias') }
@@ -102,9 +124,8 @@ RSpec.describe 'Additional settings resolution' do # rubocop:disable Metrics/Blo
     environment['UI_MODE'] = 'SePiA'
     expect(Service::Settings.new(environment: environment).value(:ui_mode)).to eq('sepia')
     helpers = Service::Helpers.new
-    { log_reverse: 'LOG_REVERSE', log_to_stdout: 'LOG_TO_STDOUT', gluetun_ssl_verify: 'GLUETUN_SSL_VERIFY',
-      opnsense_skip: 'OPN_SKIP', opnsense_ssl_verify: 'OPN_SSL_VERIFY', qbit_skip: 'QBIT_SKIP',
-      qbit_ssl_verify: 'QBIT_SSL_VERIFY' }.each do |key, environment_name|
+    { log_reverse: 'LOG_REVERSE', log_to_stdout: 'LOG_TO_STDOUT',
+      opnsense_skip: 'OPN_SKIP', qbit_skip: 'QBIT_SKIP' }.each do |key, environment_name|
       settings.set(key, true)
       ['true', 'TRUE', ' true ', 'false', 'yes', '1'].each do |input|
         environment[environment_name] = input
@@ -117,12 +138,25 @@ RSpec.describe 'Additional settings resolution' do # rubocop:disable Metrics/Blo
     end
   end
 
-  it 'does not retroactively validate manually inserted UI, boolean, or URL values' do
+  { gluetun_ssl_verify: 'GLUETUN_SSL_VERIFY', opnsense_ssl_verify: 'OPN_SSL_VERIFY',
+    qbit_ssl_verify: 'QBIT_SSL_VERIFY' }.each do |key, environment_name|
+    it "requires explicit false to disable #{key} and honors an ENV override of saved false" do
+      settings.set(key, false)
+      [' FaLsE ', 'true', ' TRUE ', 'yes', '0', 'falſe'].each do |input|
+        environment[environment_name] = input
+        result = Service::Settings.new(environment: environment).resolve(key)
+        expect(result.value).to eq(input != ' FaLsE ')
+        expect(result.environment_override?).to be(true)
+      end
+    end
+  end
+
+  it 'keeps legacy UI and URL values readable and verifies TLS for an unrecognized boolean' do
     { ui_mode: 'SePiA', gluetun_ssl_verify: 'yes', qbit_addr: 'unusual-manual-address' }
       .each { |key, value| Setting.create(name: key.to_s, value: value) }
 
     expect(settings.value(:ui_mode)).to eq('sepia')
-    expect(settings.value(:gluetun_ssl_verify)).to be(false)
+    expect(settings.value(:gluetun_ssl_verify)).to be(true)
     expect(settings.value(:qbit_addr)).to eq('unusual-manual-address')
   end
 

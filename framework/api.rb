@@ -48,6 +48,14 @@ module Framework
         { 'configured_port_source' => configured.port_source, 'restart_required' => true }
       end
 
+      def integration_tls_verification(settings)
+        running = Service::IntegrationSynchronization.running_tls_verification
+        { gluetun_ssl_verify: :gluetun_ssl_verify, opn_ssl_verify: :opnsense_ssl_verify,
+          qbit_ssl_verify: :qbit_ssl_verify }.transform_values do |key|
+          { configured: settings.value(key), running: running[key] }
+        end
+      end
+
       def derive_wireguard_public_key! # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
         if request.GET.keys.intersect?(%w[private_key private-key])
           error!({ 'error' => 'private_key must be provided in the JSON request body' }, 422)
@@ -234,6 +242,7 @@ module Framework
     get '/about' do # rubocop:disable Metrics/BlockLength
       helpers = Service::Helpers.new
       settings = Service::Settings.new
+      tls = integration_tls_verification(settings)
 
       { 'about' => {
           app_version: helpers.app_version,
@@ -244,8 +253,10 @@ module Framework
           start_time: Framework::Uptime.started_at,
           uptime: Framework::Uptime.uptime_seconds.to_i
         },
+        'tls_verification' => tls,
         'env_variables' => {
           **Service::Settings::DIAGNOSTIC_MASKS,
+          **tls.transform_values { |mode| mode[:running].nil? ? mode[:configured] : mode[:running] },
           'ui_mode': ENV['UI_MODE'],
           'loop_freq': settings.value(:loop_freq),
           'required_attempts': ENV['REQUIRED_ATTEMPTS'],
@@ -256,16 +267,13 @@ module Framework
             port_source: settings.value(:port_source)
           ),
           'gluetun_addr': helpers.redact_url_credentials(settings.value(:gluetun_addr)),
-          'gluetun_ssl_verify': settings.value(:gluetun_ssl_verify),
           'proton_gateway': settings.value(:proton_gateway),
           'opn_skip': helpers.true?(ENV['OPN_SKIP']),
           'opn_interface_addr': helpers.redact_url_credentials(ENV['OPN_INTERFACE_ADDR']),
           'opn_alias_name': settings.value(:opnsense_alias_name),
           'opn_proton_alias_name': ENV['OPN_PROTON_ALIAS_NAME'],
-          'opn_ssl_verify': settings.value(:opnsense_ssl_verify),
           'qbit_skip': helpers.true?(ENV['QBIT_SKIP']),
-          'qbit_addr': helpers.redact_url_credentials(ENV['QBIT_ADDR']),
-          'qbit_ssl_verify': settings.value(:qbit_ssl_verify)
+          'qbit_addr': helpers.redact_url_credentials(ENV['QBIT_ADDR'])
         } }
     end
 

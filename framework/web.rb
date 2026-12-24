@@ -76,6 +76,7 @@ module Framework
       @settings_notice = request.session.delete(:settings_notice)
       @settings_error = request.session.delete(:settings_error)
       request.env['qbop.record_activity'] = false if @settings_error
+      @running_tls_verification = Service::IntegrationSynchronization.running_tls_verification
       Setting.db.transaction do
         @settings_sections = settings_presentation.sections
         @integration_revisions = settings_service.integration_revisions
@@ -402,6 +403,7 @@ module Framework
     def settings_success_message(entry, action, changed:)
       message = "#{entry.label} #{action}."
       return message unless entry.restart_required? && changed
+      return "#{message} Restart qbop to apply this change to browser sessions." if entry.session_limit?
 
       "#{message} Restart qbop to apply this change to the running synchronization job."
     end

@@ -118,7 +118,7 @@ After AMD64 and ARM64 checks pass, the workflow refreshes the current release's 
 
 ## Configuration
 
-Use **Settings** at `/settings` to save application, integration, and logging values in SQLite, or manage them through Compose environment variables. Authentication and OIDC use environment variables.
+Use **Settings** at `/settings` to save application, browser session expiration, integration, and logging values in SQLite, or manage them through Compose environment variables. Sign-in methods and OIDC use environment variables.
 
 An authoritative environment variable takes precedence over a saved setting, which takes precedence over the default. Environment-managed controls are read-only.
 
@@ -151,6 +151,14 @@ To move an ENV-managed setting into the UI:
 
 qbop may use a default or lack a required value until you save the new setting. Transfer any ENV values you want to keep by entering them in Settings.
 
+#### Moving browser session limits from ENV to Settings
+
+Before removing either ENV assignment, check the pair that qbop will use on restart. For the removed value, qbop uses a saved Settings override or the default of `1800` seconds idle and `43200` seconds maximum age. If both limits are positive, idle must be at most maximum age. A value of `0` disables that limit. Remove the assignment entirely because a blank value is invalid.
+
+Move one limit at a time and keep the pair valid at each restart. If a fallback would make the pair invalid, adjust the other limit before removing the assignment, or move that other limit first. For example, if idle is `120` in ENV and maximum age is saved as `120`, raise the saved maximum age to at least `1800` first. Then remove the idle ENV assignment, recreate qbop, and save idle as `120` in Settings. You can then restore the desired maximum age and restart qbop.
+
+If an invalid pair prevents startup, restore the last working ENV values or temporarily set both ENV variables to a valid pair such as `1800` and `43200`. Recreate qbop with the existing volumes. Use Settings to clear incompatible saved overrides, then remove the temporary ENV assignments in a sequence that keeps the fallback pair valid.
+
 ### Encrypted credentials and backups
 
 qbop encrypts integration API keys, usernames, and passwords saved in SQLite with AES-256-GCM. The first credential save creates `data/settings_encryption_key.txt`. Browser sessions use a separate `data/session_secret.txt`.
@@ -165,7 +173,9 @@ If you cannot recover the original key, clear every saved integration credential
 
 Gluetun, OPNsense and qBittorrent accept HTTP(S) base URLs with private IP addresses, DNS names, bracketed IPv6 literals and reverse-proxy path prefixes. For example, `https://[fd00::5]:8443/proxy/qbit/` sends qBittorrent API requests under `/proxy/qbit/`. Use the dedicated credential settings and keep query strings, fragments and userinfo out of base URLs. qbop continues to ignore and mask legacy userinfo in `GLUETUN_ADDR`.
 
-Certificate verification is mandatory for HTTPS integration URLs. qbop checks the certificate chain and the hostname or IP address in the URL. Before upgrading, remove legacy `false` overrides of `GLUETUN_SSL_VERIFY`, `OPN_SSL_VERIFY` and `QBIT_SSL_VERIFY`, or set them to `true`. Check both ENV and saved Settings. HTTPS with an effective `false` fails configuration. An invalid or untrusted certificate fails the connection. Configure the final URL directly because qbop does not follow integration redirects or retry HTTPS requests over HTTP. Explicit `http://` URLs remain supported and carry credentials in plaintext.
+qbop verifies HTTPS integration certificates and checks that they match the hostname or IP address in the URL by default. Set `GLUETUN_SSL_VERIFY`, `OPN_SSL_VERIFY`, or `QBIT_SSL_VERIFY` to `false` in ENV or saved Settings to opt out for that integration. ENV takes precedence over saved Settings. HTTPS still encrypts the connection with verification disabled, but an attacker can impersonate the server, intercept credentials, and modify requests or responses. Prefer configuring trust for private certificates. Settings shows a warning for each configured TLS opt-out. qbop logs a warning once per opted-out HTTPS integration per process. OIDC and GitHub always verify certificates.
+
+Configure the final URL directly. qbop does not follow integration redirects or retry failed certificate verification with verification disabled or over HTTP. Explicit `http://` URLs remain supported and carry credentials in plaintext.
 
 For a private CA, add the issuing CA to the trust store available to qbop and make sure the server supplies its intermediate certificates. The certificate needs a subject alternative name for the DNS name or IP address in the configured URL. With Compose, mount a read-only PEM bundle readable by UID `1234` and set `SSL_CERT_FILE` for Ruby/OpenSSL. Include the public CA roots you need in that bundle because it replaces the default CA file for the whole qbop process, including GitHub release checks and OIDC. Recreate qbop after changing its environment or mounted bundle. [Ruby OpenSSL trust store documentation](https://docs.ruby-lang.org/en/master/OpenSSL/X509/Store.html)
 
@@ -188,7 +198,7 @@ qbop binds credentials to the scheme, host, port and base path. On upgrade, it p
 
 For an ENV-managed destination, retain the previous Compose or environment file, set the candidate address and credentials together, and recreate qbop. In Settings, confirm the ENV destination and authorize its configured credentials. qbop blocks authentication to a changed destination until that test succeeds. If you cancel or the test fails, restore the previous environment and recreate qbop. This flow uses the original ENV precedence throughout and needs no intermediate startup with empty credentials.
 
-qbop retains one previous set of saved address and encrypted credential overrides. Use **Test and restore** to validate and reactivate them. Restore the old ENV values first if the previous configuration depended on them. If qbop never established the previous address, enter it explicitly before restoring its saved credentials. Each successful move replaces the previous backup, and **Discard previous settings** removes it. Credentials held only in ENV must be recovered from the environment source.
+qbop retains one previous set of saved address and encrypted credential overrides. Use **Test and restore** to validate and reactivate them. The form shows the transport mode for the probe, which uses the current configured TLS setting. Restore the old ENV values first if the previous configuration depended on them. If qbop never established the previous address, enter it explicitly before restoring its saved credentials. Each successful move replaces the previous backup, and **Discard previous settings** removes it. Credentials held only in ENV must be recovered from the environment source.
 
 Pending OPNsense applies are tied to the original destination and alias. If you restore that target, qbop retries its pending apply when the alias still matches the desired port. qbop preserves transition history when the target changes. After upgrading, check pending applies recorded by older versions on the original firewall because those records lack a destination assignment.
 
@@ -223,7 +233,7 @@ These settings apply only when `PORT_SOURCE=gluetun`.
 | `GLUETUN_API_KEY` | | Control API key sent as `X-API-Key`. Takes precedence over Basic credentials. |
 | `GLUETUN_USER` | | HTTP Basic username; requires `GLUETUN_PASS` when no API key is configured. |
 | `GLUETUN_PASS` | | HTTP Basic password; requires `GLUETUN_USER` when no API key is configured. If neither authentication method is configured, requests are unauthenticated. |
-| `GLUETUN_SSL_VERIFY` | `true` | HTTPS requires certificate and hostname verification. |
+| `GLUETUN_SSL_VERIFY` | `true` | Verify HTTPS certificates and hostnames. See the [risks of opting out](#integration-urls-and-https-upgrades). |
 
 #### OPNsense settings
 
@@ -235,7 +245,7 @@ These settings apply only when `PORT_SOURCE=gluetun`.
 | `OPN_API_SECRET` | | OPNsense API Secret |
 | `OPN_ALIAS_NAME` | | Preferred firewall alias used for the selected source's forwarded port. A populated value takes precedence over `OPN_PROTON_ALIAS_NAME`. For example, `vpn_forwarded_port`. |
 | `OPN_PROTON_ALIAS_NAME` | | Supported backwards-compatible fallback when `OPN_ALIAS_NAME` is unset, empty, or whitespace-only. Existing configurations continue working. |
-| `OPN_SSL_VERIFY` | `true` | HTTPS requires certificate and hostname verification. |
+| `OPN_SSL_VERIFY` | `true` | Verify HTTPS certificates and hostnames. See the [risks of opting out](#integration-urls-and-https-upgrades). |
 
 The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/about` returns it as `opn_alias_name`. The existing `opn_proton_alias_name` API field continues showing the configured legacy value.
 
@@ -248,15 +258,15 @@ The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/ab
 | `QBIT_API_KEY` | | qBittorrent API key. If set, this is used instead of `QBIT_USER` and `QBIT_PASS`. Requires qBittorrent 5.2.0 or newer. |
 | `QBIT_USER` | | qBittorrent username. Used when `QBIT_API_KEY` is not set. |
 | `QBIT_PASS` | | qBittorrent password. Used when `QBIT_API_KEY` is not set. |
-| `QBIT_SSL_VERIFY` | `true` | HTTPS requires certificate and hostname verification. |
+| `QBIT_SSL_VERIFY` | `true` | Verify HTTPS certificates and hostnames. See the [risks of opting out](#integration-urls-and-https-upgrades). |
 
 #### Authentication and OIDC settings
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `WEB_AUTH_ENABLED` | `true` | Require browser authentication for the web UI. Disable only if the UI is protected by another trusted access layer. |
-| `WEB_SESSION_IDLE_SECONDS` | `1800` | End a browser session after this many seconds without activity. Automatic live updates do not count. |
-| `WEB_SESSION_MAX_AGE_SECONDS` | `43200` | End a browser session this many seconds after sign-in, regardless of activity. |
+| `WEB_SESSION_IDLE_SECONDS` | `1800` | Seconds of inactivity before a browser session expires. Set to `0` to disable the idle limit. Automatic live updates do not count. |
+| `WEB_SESSION_MAX_AGE_SECONDS` | `43200` | Seconds after sign-in before a browser session expires, regardless of activity. Set to `0` to disable the maximum age. |
 | `LOCAL_LOGIN_ENABLED` | `true` | Offer and accept local password login. This does not remove the local account, setup, account management, or password recovery. |
 | `OIDC_ENABLED` | `false` | Enable optional OpenID Connect browser authentication. OIDC is not initialized when disabled. |
 | `OIDC_ISSUER` | | HTTPS issuer URL used for standard OIDC discovery, such as `https://id.example.com`. Required when OIDC and browser authentication are enabled. HTTP issuers are rejected, including on loopback. |
@@ -345,7 +355,11 @@ qbop generates the browser session secret in the persistent data volume.
 
 Browser sessions also have active records in SQLite. The upgrade that introduces active sessions asks existing browser users to sign in again. It preserves administrator credentials, OIDC identity links and API keys.
 
-Both session limits accept positive integers. The idle limit must be at most the maximum age. Successful browser navigation and form submissions count as activity. Rejected submissions, their error pages, live refreshes, EventSource connections and static assets do not. When a live session ends, the next check redirects to a sign-in page that requires a deliberate action, including for automatic OIDC deployments. Event streams check before sending notifications and at least every 15 seconds while idle.
+Configure the limits under **Settings → Browser sessions** or through ENV, then restart qbop. The idle limit measures time since the last qualifying activity. The maximum age measures time since sign-in, regardless of activity. Both accept integers from 0 through 2147483647. Set either to `0` to disable it independently. When both are `0`, qbop disables automatic browser session expiration. When both are enabled, the idle limit must be at most the maximum age. ENV takes precedence, including an explicit `0`. An explicitly blank ENV value is invalid.
+
+On restart with changed limits, qbop removes sessions expired under the previous limits before applying the new ones. Existing sessions without a record of their previous limits require sign-in again.
+
+Successful browser navigation and form submissions count as activity. Rejected submissions, their error pages, live refreshes, EventSource connections and static assets do not. When a live session ends, the next check redirects to a sign-in page that requires a deliberate action, including for automatic OIDC deployments. Event streams check before sending notifications and at least every 15 seconds while idle.
 
 Sign-out revokes the current browser session. A password change revokes other browser sessions. Terminal password recovery revokes all browser sessions. API keys remain independent of browser sessions.
 
@@ -490,7 +504,9 @@ The deprecated `GET /api/tools/pubkey` endpoint has been removed. Update clients
 
 `/api/health` adds a `worker` field with `starting`, `running`, `retrying`, `configuration_error`, or `stopped`. It returns `503` until the current process has a fresh forwarded-port observation and each enabled target has reconciled that port. A successful target check stays fresh for three effective polling intervals. Proton source freshness also expires at the 60-second lease boundary. Skipped integrations report `"skipped"`. During shutdown, queued requests receive a `503` shutdown response. `/api/stats` continues to expose persisted check times for diagnostics.
 
-The browser About page shows configured values. `/api/about` retains its legacy environment-derived fields. Both mask integration credentials as `***`, including `qbit_user` even when blank or unset. Settings and both About responses hide embedded URL credentials and show `[invalid URL]` for malformed addresses or URLs with queries or fragments. Common reverse-proxy paths remain visible. Other paths appear as `/[redacted]` because they can contain tokens.
+The browser About page shows configured values. Settings warns while a running worker uses unverified HTTPS, including after verification is enabled in the configuration and before qbop restarts. In `/api/about`, `tls_verification` shows the configured and running HTTPS verification modes separately. A `null` running value means the worker has no active HTTPS client for that integration. The existing `env_variables` TLS flags stay boolean and use the running mode when available or the configured value otherwise.
+
+Both About responses mask integration credentials as `***`, including `qbit_user` even when blank or unset. Settings and both About responses hide embedded URL credentials and show `[invalid URL]` for malformed addresses or URLs with queries or fragments. Common reverse-proxy paths remain visible. Other paths appear as `/[redacted]` because they can contain tokens.
 
 qbop sends `Cache-Control: private, no-store` on dynamic pages and API responses, including diagnostics, errors and redirects. Public static files retain their existing cache behavior.
 
@@ -530,7 +546,7 @@ Stats and history show downstream synchronization status for OPNsense and qBitto
 
 The status panel shows the last observed saved OPNsense alias port and the current apply status after a successful read for the configured destination and alias. Until the configured target has a usable observation, the status panel shows unknown values and API stats use the startup values, including `current_port: 0`. Health requires a fresh acknowledged apply or an exact saved-alias match to the existing acknowledgment for the current forwarded port. After a successful read, the panel can still show `pending` during port-source outages. The running firewall port is unknown. History keeps the recorded result for each transition. The OPNsense API history fields `status` and `synced_at` retain their existing format. In API stats, `opnsense.current_port` reports the saved alias until the selected target has an acknowledged configuration update. Afterward it reports the tracked configuration port and can lag a later saved change while its apply is pending.
 
-The OPNsense longest-port record is a historical maximum across all destinations and aliases. The browser shows it in the longest-time section, and the API exposes the same record in seconds as `records.longest_time_on_same_port.opnsense`.
+qbop retains the OPNsense historical maximum for time on the same port across destination and alias changes. The browser shows the record under `opnsense` in the longest-time section, and `/api/stats` reports it in seconds as `records.longest_time_on_same_port.opnsense`.
 
 #### OPNsense recovery
 

@@ -17,11 +17,23 @@
     <label><input type="checkbox" name="confirm_destination" value="yes" required /> I approve this destination and the credentials selected above</label>
     <button type="submit" name="action" value="migrate">Test and activate</button>
   </form>
-  <% if @previous_integrations.include?(address.key) %>
+  <% if @previous_integrations.key?(address.key) %>
+  <% scheme = @previous_integrations[address.key] %>
+  <% verify = entries.find { |entry| entry.key == Service::IntegrationDestinations::TLS_KEYS.fetch(address.key) }.value %>
   <form action="<%= action %>" method="post">
     <%= request.env.fetch('rodauth').csrf_tag(action) %>
     <input type="hidden" name="destination_revision" value="<%= h(@integration_revisions.fetch(address.key)) %>" />
     <label>Previous address, required if it was never confirmed <input name="address_value" type="url" /></label>
+    <% if scheme == 'http' %>
+    <p class="terminal-alert terminal-alert-error">The restore probe uses HTTP and sends credentials in plaintext.</p>
+    <% elsif verify %>
+    <p><%= scheme == 'https' ? 'The restore probe verifies the HTTPS certificate and hostname.' : 'For an HTTPS address, the restore probe verifies the certificate and hostname.' %></p>
+    <% else %>
+    <p class="terminal-alert terminal-alert-error"><%= scheme == 'https' ? 'The restore probe uses unverified HTTPS.' : 'If the previous address uses HTTPS, the restore probe will use unverified HTTPS.' %> Attackers can impersonate the server and intercept credentials.</p>
+    <% end %>
+    <% if scheme.nil? %>
+    <p>An HTTP address sends credentials in plaintext.</p>
+    <% end %>
     <label><input type="checkbox" name="reuse_credentials" value="yes" /> Authorize current ENV credentials for the previous destination</label>
     <label><input type="checkbox" name="confirm_destination" value="yes" required /> Confirm action on previous settings</label>
     <button type="submit" name="action" value="restore">Test and restore</button>

@@ -215,7 +215,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     ENV.update('UI_MODE' => 'LiGhT', 'REQUIRED_ATTEMPTS' => '5abc', 'LOG_LINES' => '7000abc',
                'LOG_REVERSE' => 'TRUE', 'LOG_TO_STDOUT' => ' true ', 'OPN_SKIP' => 'TRUE',
                'OPN_INTERFACE_ADDR' => 'https://legacy-firewall/proxy/', 'OPN_SSL_VERIFY' => 'TRUE',
-               'QBIT_SKIP' => 'false', 'QBIT_ADDR' => 'http://legacy-qbit:8080/qbit/', 'QBIT_SSL_VERIFY' => ' true ')
+               'QBIT_SKIP' => 'false', 'QBIT_ADDR' => 'http://legacy-qbit:8080/qbit/', 'QBIT_SSL_VERIFY' => ' FaLsE ')
 
     expect(response_json(api_get('/api/about'))['env_variables']).to include(
       'ui_mode' => 'LiGhT', 'required_attempts' => '5abc', 'log_lines' => '7000abc',
@@ -248,6 +248,18 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
           opn_api_key opn_api_secret opn_alias_name opn_proton_alias_name opn_ssl_verify qbit_skip qbit_addr
           qbit_api_key qbit_user qbit_pass qbit_ssl_verify]
     )
+  end
+
+  it 'reports configured TLS flags and no running HTTPS mode without a worker client' do
+    Service::Settings.new.set(:qbit_ssl_verify, false)
+    body = response_json(api_get('/api/about'))
+
+    expect(body['tls_verification']).to eq(
+      'gluetun_ssl_verify' => { 'configured' => true, 'running' => nil },
+      'opn_ssl_verify' => { 'configured' => true, 'running' => nil },
+      'qbit_ssl_verify' => { 'configured' => false, 'running' => nil }
+    )
+    expect(body.dig('env_variables', 'qbit_ssl_verify')).to be(false)
   end
 
   it 'uses the stored alias when both ENV aliases are blank while retaining the raw legacy API field' do

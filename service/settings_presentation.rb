@@ -4,12 +4,21 @@ require_relative 'settings'
 module Service
   # Descriptions and controls for the browser editor; resolution and validation remain in Settings.
   class SettingsPresentation
+    TLS_VERIFICATION_DESCRIPTION = 'Verify the HTTPS certificate and hostname (default: true). ' \
+                                   'Disabling it lets attackers pose as the server and intercept credentials.'.freeze
+
     GROUPS = {
       'Application' => {
         ui_mode: 'Color theme for the browser interface',
         loop_freq: 'Seconds between forwarded-port checks',
         required_attempts: 'Consecutive mismatches before qbop updates a downstream integration',
         port_source: 'Selects where qbop obtains the forwarded port'
+      },
+      'Browser sessions' => {
+        web_session_idle_seconds: 'Seconds of inactivity before sign-in is required. Live updates do not count. ' \
+                                  'The default is 1800. Set to 0 to disable the idle limit.',
+        web_session_max_age_seconds: 'Seconds after sign-in before the session ends, even during activity. ' \
+                                     'The default is 43200. Set to 0 to disable the maximum age.'
       },
       'ProtonVPN' => {
         proton_gateway: 'VPN gateway used for ProtonVPN NAT-PMP port requests'
@@ -19,7 +28,7 @@ module Service
         gluetun_api_key: 'Control API key that takes precedence over Basic authentication',
         gluetun_user: 'Basic authentication username, used when no API key is configured',
         gluetun_pass: 'Basic authentication password. Configure both username and password.',
-        gluetun_ssl_verify: 'HTTPS requires certificate and hostname verification.'
+        gluetun_ssl_verify: TLS_VERIFICATION_DESCRIPTION
       },
       'OPNsense' => {
         opnsense_skip: 'Skip OPNsense port synchronization and WireGuard import.',
@@ -27,7 +36,7 @@ module Service
         opnsense_api_key: 'OPNsense API key',
         opnsense_api_secret: 'OPNsense API secret',
         opnsense_alias_name: 'OPNsense firewall alias synchronized with the forwarded port',
-        opnsense_ssl_verify: 'HTTPS requires certificate and hostname verification.'
+        opnsense_ssl_verify: TLS_VERIFICATION_DESCRIPTION
       },
       'qBittorrent' => {
         qbit_skip: 'Skip qBittorrent port synchronization.',
@@ -35,7 +44,7 @@ module Service
         qbit_api_key: 'Bearer API key that takes precedence over username/password login',
         qbit_user: 'Login username, used when no API key is configured',
         qbit_pass: 'Login password, used when no API key is configured',
-        qbit_ssl_verify: 'HTTPS requires certificate and hostname verification.'
+        qbit_ssl_verify: TLS_VERIFICATION_DESCRIPTION
       },
       'Logging' => {
         log_lines: 'Default number of lines shown in the log viewer',
@@ -44,7 +53,7 @@ module Service
       }
     }.transform_values(&:freeze).freeze
     DYNAMIC_KEYS = %i[ui_mode log_lines log_reverse].freeze
-    private_constant :GROUPS, :DYNAMIC_KEYS
+    private_constant :TLS_VERIFICATION_DESCRIPTION, :GROUPS, :DYNAMIC_KEYS
 
     Entry = Data.define(:metadata, :description, :restart_required) do
       extend Forwardable
@@ -53,6 +62,12 @@ module Service
                      :choices, :minimum, :maximum
 
       def restart_required? = restart_required
+
+      def session_limit? = Settings::SESSION_LIMIT_KEYS.include?(key)
+
+      def tls_verification_disabled?
+        IntegrationDestinations::TLS_KEYS.value?(key) && value == false
+      end
 
       def invalid_port_source?
         key == :port_source && !choices.include?(input_value)
@@ -73,9 +88,7 @@ module Service
         metadata.input_type == :boolean ? (value.to_s.downcase == 'true').to_s : display_value
       end
 
-      def display_value
-        secret? ? '' : value.to_s
-      end
+      def display_value = secret? ? '' : value.to_s
 
       def source_label
         return 'Environment' if environment_override?

@@ -12,8 +12,16 @@ module Service
     ConfigurationError = SettingsEncryption::ConfigurationError
     Resolution = SettingsResolution
     Destinations = IntegrationDestinations
+    SESSION_LIMIT_KEYS = %i[web_session_idle_seconds web_session_max_age_seconds].freeze
+    SESSION_LIMIT_RANGE = 0..2_147_483_647
 
     DEFINITIONS = {
+      web_session_idle_seconds: { environment: %w[WEB_SESSION_IDLE_SECONDS], name: 'web_session_idle_seconds',
+                                  default: 1800, blank_is_absent: false, read: :session_limit, write: :integer,
+                                  range: SESSION_LIMIT_RANGE },
+      web_session_max_age_seconds: { environment: %w[WEB_SESSION_MAX_AGE_SECONDS], name: 'web_session_max_age_seconds',
+                                     default: 43_200, blank_is_absent: false, read: :session_limit, write: :integer,
+                                     range: SESSION_LIMIT_RANGE },
       loop_freq: { environment: %w[LOOP_FREQ], name: 'loop_freq', default: 45, blank_is_absent: true,
                    read: :loop_frequency, write: :integer },
       required_attempts: { environment: %w[REQUIRED_ATTEMPTS], name: 'required_attempts', default: 3,
@@ -33,7 +41,7 @@ module Service
       gluetun_addr: { environment: %w[GLUETUN_ADDR], name: 'gluetun_addr', default: 'http://gluetun:8000',
                       blank_is_absent: true, write: :url },
       gluetun_ssl_verify: { environment: %w[GLUETUN_SSL_VERIFY], name: 'gluetun_ssl_verify', default: true,
-                            blank_is_absent: true, read: :boolean, write: :boolean },
+                            blank_is_absent: true, read: :tls_verification, write: :boolean },
       opnsense_skip: { environment: %w[OPN_SKIP], name: 'opnsense_skip', default: 'false', blank_is_absent: true,
                        preserve_blank: true, write: :boolean },
       opnsense_interface_addr: { environment: %w[OPN_INTERFACE_ADDR], name: 'opnsense_interface_addr', default: nil,
@@ -41,13 +49,13 @@ module Service
       opnsense_alias_name: { environment: %w[OPN_ALIAS_NAME OPN_PROTON_ALIAS_NAME], name: 'opnsense_alias_name',
                              default: nil, blank_is_absent: true, write: :text },
       opnsense_ssl_verify: { environment: %w[OPN_SSL_VERIFY], name: 'opnsense_ssl_verify', default: true,
-                             blank_is_absent: true, read: :boolean, write: :boolean },
+                             blank_is_absent: true, read: :tls_verification, write: :boolean },
       qbit_skip: { environment: %w[QBIT_SKIP], name: 'qbit_skip', default: 'false', blank_is_absent: true,
                    preserve_blank: true, write: :boolean },
       qbit_addr: { environment: %w[QBIT_ADDR], name: 'qbit_addr', default: nil, blank_is_absent: true,
                    preserve_blank: true, write: :url },
       qbit_ssl_verify: { environment: %w[QBIT_SSL_VERIFY], name: 'qbit_ssl_verify', default: true,
-                         blank_is_absent: true, read: :boolean, write: :boolean },
+                         blank_is_absent: true, read: :tls_verification, write: :boolean },
       gluetun_api_key: { environment: %w[GLUETUN_API_KEY], name: 'gluetun_api_key', default: nil,
                          blank_is_absent: true, write: :secret, secret: true },
       gluetun_user: { environment: %w[GLUETUN_USER], name: 'gluetun_user', default: nil,
@@ -87,6 +95,15 @@ module Service
     def value(key) = resolve(key).value
 
     def self.keys = DEFINITIONS.keys
+
+    def session_limits
+      definitions = DEFINITIONS.values_at(*SESSION_LIMIT_KEYS)
+      stored_values = Setting.where(name: SESSION_LIMIT_KEYS.map(&:to_s)).select_hash(:name, :value)
+      idle, max_age = definitions.map { |definition| resolve_setting(definition, stored_values:).value }
+      return [idle, max_age] unless idle.positive? && max_age.positive? && idle > max_age
+
+      raise ValidationError, 'WEB_SESSION_IDLE_SECONDS must not exceed WEB_SESSION_MAX_AGE_SECONDS.'
+    end
 
     def database_value_present?(key)
       !Setting.where(name: DEFINITIONS.fetch(key).fetch(:name)).empty?
@@ -129,14 +146,14 @@ module Service
 
     def set(key, value, revision: nil)
       definition = write_definition(key)
-      change_integration_setting(key, revision:) { persist(definition, canonical_database_value(definition, value)) }
+      change_setting(key, revision:) { persist(definition, canonical_database_value(definition, value)) }
       @resolutions.delete(key)
       resolve(key)
     end
 
     def delete(key, revision: nil)
       definition = write_definition(key)
-      change_integration_setting(key, revision:, deleting: true) { Setting.where(name: definition.fetch(:name)).delete }
+      change_setting(key, revision:, deleting: true) { Setting.where(name: definition.fetch(:name)).delete }
       @resolutions.delete(key)
       resolve(key)
     end
@@ -204,7 +221,10 @@ module Service
 
     def previous_integrations
       names = Destinations::CREDENTIALS.keys.to_h { |address| [Destinations.previous_key(address), address] }
-      Setting.where(name: names.keys).select_map(:name).map { |name| names.fetch(name) }
+      Setting.where(name: names.keys).select_hash(:name, :value).to_h do |name, backup|
+        address = names.fetch(name)
+        [address, previous_integration_scheme(address, backup)]
+      end
     end
 
     def environment_managed?(key)
@@ -257,6 +277,36 @@ module Service
     end
 
     private
+
+    def previous_integration_scheme(address, backup)
+      saved = JSON.parse(backup)
+      return unless saved.is_a?(Hash)
+
+      binding = saved['binding']
+      values = saved['values']
+      return unless binding.is_a?(Hash) && binding['destination'] && values.is_a?(Hash)
+
+      value = resolve_setting(DEFINITIONS.fetch(address), stored_values: values).value
+      confirmed_restore_scheme(address, value, binding)
+    rescue JSON::ParserError
+      nil
+    end
+
+    def confirmed_restore_scheme(address, value, binding)
+      effective = Destinations.effective_url(address, value, binding)
+      return unless Destinations.identity(address, effective) == binding['destination']
+
+      Destinations.parse(address, effective).scheme
+    end
+
+    def change_setting(key, revision:, deleting: false, &block)
+      return change_integration_setting(key, revision:, deleting:, &block) unless SESSION_LIMIT_KEYS.include?(key)
+
+      Setting.db.transaction(mode: :immediate) do
+        yield
+        session_limits
+      end
+    end
 
     def encrypt_replacements(replacements)
       replacements.to_h { |key, value| [key.to_s, canonical_database_value(DEFINITIONS.fetch(key), value)] }
@@ -381,15 +431,20 @@ module Service
 
     def resolve_setting(definition, include_secret: true, stored_values: nil)
       value, source, environment_name, env_override = selected_value(definition, include_secret:, stored_values:)
-      value = case definition[:read]
-              when :loop_frequency then self.class.validate_loop_frequency(value)
-              when :required_attempts then self.class.validate_required_attempts(value)
-              when :downcase then value&.to_s&.downcase
-              when :boolean then value.to_s.downcase == 'true'
-              else value
-              end
+      value = normalize_value(definition, value)
       Resolution.new(value: value.freeze, source: source, environment_name:, input_type: definition[:write],
                      environment_override: env_override, secret: definition.fetch(:secret, false))
+    end
+
+    def normalize_value(definition, value)
+      case definition[:read]
+      when :loop_frequency then self.class.validate_loop_frequency(value)
+      when :required_attempts then self.class.validate_required_attempts(value)
+      when :downcase then value&.then { |text| text.to_s.downcase }
+      when :tls_verification then value.to_s.strip.downcase(:ascii) != 'false'
+      when :session_limit then SettingsValidation.canonical_value(definition, value).to_i
+      else value
+      end
     end
 
     def selected_value(definition, include_secret:, stored_values:)

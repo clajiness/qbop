@@ -3,7 +3,7 @@ require 'tmpdir'
 require_relative '../../framework/active_sessions'
 
 RSpec.describe Framework::ActiveSessions do # rubocop:disable Metrics/BlockLength
-  let(:policy) { described_class.new({}) }
+  let(:policy) { described_class.new(1800, 43_200) }
 
   def create_table(db)
     db.create_table(described_class::TABLE) do
@@ -19,14 +19,34 @@ RSpec.describe Framework::ActiveSessions do # rubocop:disable Metrics/BlockLengt
     Sequel.function(:datetime, described_class::NOW, "-#{seconds} seconds")
   end
 
-  it 'uses validated idle and absolute configuration' do
-    expect(policy.idle_seconds).to eq(1800)
-    expect(policy.lifetime_seconds).to eq(43_200)
-    expect(described_class.new('WEB_SESSION_IDLE_SECONDS' => '120').idle_seconds).to eq(120)
-    expect { described_class.new('WEB_SESSION_IDLE_SECONDS' => '0') }.to raise_error(ArgumentError, /IDLE_SECONDS/)
-    expect { described_class.new('WEB_SESSION_MAX_AGE_SECONDS' => 'garbage') }.to raise_error(ArgumentError, /MAX_AGE/)
-    expect { described_class.new('WEB_SESSION_MAX_AGE_SECONDS' => '60') }
-      .to raise_error(ArgumentError, /must not exceed/)
+  {
+    [0, 60] => :created_at,
+    [120, 0] => :last_use,
+    [0, 0] => nil
+  }.each do |(idle, lifetime), expiration_column|
+    it "checks and prunes only enabled limits with idle #{idle} and maximum age #{lifetime}" do
+      policy = described_class.new(idle, lifetime)
+      db = Sequel.sqlite
+      create_table(db)
+      rows = db[described_class::TABLE].where(account_id: 1)
+      timestamps = { last_use: seconds_ago(120), created_at: seconds_ago(120) }
+      rows.insert(account_id: 1, session_id: 'active', **timestamps.except(expiration_column))
+      rows.insert(account_id: 1, session_id: 'aged', **timestamps)
+      active = rows.where(session_id: 'active')
+      aged = rows.where(session_id: 'aged')
+
+      expect(policy.active?(active)).to be(true)
+      expect(policy.active?(active, touch: true)).to be(true)
+      expect(policy.active?(aged)).to eq(expiration_column.nil?)
+      expect(policy.active?(aged, touch: true)).to eq(expiration_column.nil?)
+      expect(policy.prune(rows)).to eq(expiration_column ? 1 : 0)
+      expect(active.count).to eq(1)
+      active.delete
+      expect(policy.active?(active)).to be(false)
+      expect(policy.active?(active, touch: true)).to be(false)
+    ensure
+      db&.disconnect
+    end
   end
 
   %i[last_use created_at].zip([1800, 43_200]).each do |column, deadline|

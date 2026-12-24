@@ -57,17 +57,18 @@ RSpec.describe 'Integration HTTP transport' do # rubocop:disable Metrics/BlockLe
     IntegrationHttpFixture.new(tls:, &handler).tap { |server| fixtures << server }
   end
 
-  def gluetun(url)
-    Service::Gluetun.new(gluetun_addr: url, gluetun_api_key: 'synthetic-gluetun-key')
+  def gluetun(url, **settings)
+    Service::Gluetun.new(gluetun_addr: url, gluetun_api_key: 'synthetic-gluetun-key', **settings)
   end
 
   def qbit(url, **settings)
     Service::Qbit.new(qbit_addr: url, qbit_user: 'synthetic-user', qbit_pass: 'synthetic-password', **settings)
   end
 
-  def opnsense(url)
+  def opnsense(url, **settings)
     Service::Opnsense.new(opnsense_interface_addr: url, opnsense_alias_name: '_VPN_Port_1',
-                          opnsense_api_key: 'synthetic-opn-key', opnsense_api_secret: 'synthetic-opn-secret')
+                          opnsense_api_key: 'synthetic-opn-key', opnsense_api_secret: 'synthetic-opn-secret',
+                          **settings)
   end
 
   it 'trusts a configured private CA and keeps the verified API request under its proxy prefix' do
@@ -100,12 +101,40 @@ RSpec.describe 'Integration HTTP transport' do # rubocop:disable Metrics/BlockLe
     expect(server.requests).to be_empty
   end
 
-  it 'requires verification for HTTPS even when a legacy setting is false' do
-    server = fixture(tls:) { [200, {}, '{"listen_port":51820}'] }
+  it 'honors explicit opt-outs for all three HTTPS integrations' do
+    server = fixture(tls:) { [200, {}, '{"port":51820,"listen_port":51820,"rows":[]}'] }
+    unrelated_ca, = issue_certificate('Unrelated fixture root', serial: 3)
+    address = "#{server.url('127.0.0.1')}/proxy"
 
-    expect { qbit(server.url, qbit_ssl_verify: false) }
-      .to raise_error(Service::IntegrationError, /requires TLS verification/)
-    expect(server.requests).to be_empty
+    with_trusted_ca(unrelated_ca) do
+      expect(gluetun(address, gluetun_ssl_verify: false).current_port).to eq(51_820)
+      expect(opnsense(address, opnsense_ssl_verify: false).wireguard_runtime).to eq([])
+      expect(qbit(address, qbit_ssl_verify: false, qbit_api_key: 'synthetic-bearer').qbt_app_preferences).to eq(51_820)
+    end
+    expect(3.times.map { server.requests.pop(true)[:target] }).to eq(
+      %w[/proxy/v1/portforward /proxy/api/wireguard/service/show?rowCount=-1 /proxy/api/v2/app/preferences]
+    )
+  end
+
+  it 'warns once per opted-out HTTPS integration across recreated clients and omits the URL' do
+    transport = Service::IntegrationHttp.dup
+    transport.instance_variable_set(:@warned_settings, {})
+    stub_const('Service::IntegrationHttp', transport)
+    warning = 'GLUETUN_SSL_VERIFY=false disables HTTPS certificate verification. Credentials can be intercepted.'
+    logger = instance_double(Logger)
+    allow(Service::IntegrationHttp).to receive(:tls_warning_logger).and_return(logger)
+    expect(logger).to receive(:warn).with(warning).once
+
+    gluetun('http://private-host', gluetun_ssl_verify: false)
+    2.times { gluetun('https://user:password@private-host/private-path', gluetun_ssl_verify: false) }
+  end
+
+  it 'keeps verification enabled for GitHub without an integration opt-out' do
+    client = Service::IntegrationHttp.connection(
+      'https://api.github.com', setting: 'GitHub API address', timeout: {}, verify: false
+    )
+    expect(client.ssl.verify).to be(true)
+    expect(client.ssl.verify_hostname).to be(true)
   end
 
   it 'keeps OPNsense Basic authentication and WireGuard API requests under an explicit HTTP proxy prefix' do
@@ -123,9 +152,8 @@ RSpec.describe 'Integration HTTP transport' do # rubocop:disable Metrics/BlockLe
     receiver = fixture { [200, {}, '{"port":51820}'] }
     server = fixture(tls:) { [302, { 'Location' => "#{receiver.url}/v1/portforward" }, ''] }
 
-    with_trusted_ca do
-      expect { gluetun(server.url).current_port }.to raise_error(Service::Gluetun::PortError, /HTTP 302/)
-    end
+    expect { gluetun(server.url, gluetun_ssl_verify: false).current_port }
+      .to raise_error(Service::Gluetun::PortError, /HTTP 302/)
 
     expect(server.requests.pop(true)[:headers]['x-api-key']).to eq('synthetic-gluetun-key')
     expect(receiver.requests).to be_empty

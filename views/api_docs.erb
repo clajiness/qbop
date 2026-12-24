@@ -28,7 +28,7 @@
     <legend><strong>GET</strong> <code>/api/stats</code></legend>
     <p>returns current port, connection state, check/change times, and longest time on the same port for the selected port source, opnsense, and qbittorrent. <code>port_source</code> identifies the active source. legacy <code>protonvpn</code> and record <code>proton</code> keys represent that selected source for compatibility.</p>
     <p>for opnsense, <code>current_port</code> shows the saved alias until the selected target has an acknowledged configuration update. it can lag later saved changes while an apply is pending. before a usable read of the configured target, <code>current_port</code> is <code>0</code>. the running firewall port is unknown.</p>
-    <p><code>records.longest_time_on_same_port.opnsense</code> is the historical maximum in seconds across all opnsense destinations and aliases configured in qbop.</p>
+    <p><code>records.longest_time_on_same_port.opnsense</code> is the historical maximum in seconds. qbop retains this record across opnsense destination and alias changes.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
   -H "Authorization: Bearer $QBOP_API_KEY" \
@@ -79,6 +79,7 @@
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/about</code></legend>
     <p>returns build, schema, ruby, uptime, and non-secret configuration information. integration credentials, including <code>qbit_user</code>, always appear as <code>***</code>. integration URLs hide embedded credentials.</p>
+    <p><code>tls_verification</code> shows <code>configured</code> and <code>running</code> for <code>gluetun_ssl_verify</code>, <code>opn_ssl_verify</code>, and <code>qbit_ssl_verify</code>. Configured values come from ENV, saved Settings, or the default of <code>true</code>. Running values describe an active worker HTTPS client and are <code>null</code> when there is no such client. The same flags in <code>env_variables</code> stay boolean and use the running value when available or the configured value otherwise.</p>
     <p><code>opn_alias_name</code> reports the effective opnsense alias: a populated <code>OPN_ALIAS_NAME</code> takes precedence, otherwise <code>OPN_PROTON_ALIAS_NAME</code> is used. the legacy <code>opn_proton_alias_name</code> field remains available with its configured value.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \

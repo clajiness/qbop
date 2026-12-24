@@ -67,7 +67,7 @@ module Service
     def validated_candidate(address, stored, replacements)
       config = @settings.integration_values(address, stored_values: stored.except(*replacements.keys.map(&:to_s)))
                         .merge(replacements)
-      identity = configuration_identity(address, config)
+      identity = Destination.identity(address, config[address], strict: true)
       validate_credentials(address, config)
       keep_active_credentials(address, config, stored, replacements)
       [config, identity]
@@ -95,7 +95,7 @@ module Service
       restore_address(address, stored, url)
       config = @settings.integration_values(address, stored_values: stored)
       config[address] = Destination.effective_url(address, config[address], binding)
-      identity = configuration_identity(address, config)
+      identity = Destination.identity(address, config[address], strict: true)
       if binding['destination'] && binding['destination'] != identity
         invalid!('Restore the previous ENV address before restoring these settings')
       end
@@ -124,15 +124,6 @@ module Service
         invalid!('The confirmed address must match the current ENV address')
       end
       stored[address.to_s] = confirmed
-    end
-
-    def configuration_identity(address, config)
-      uri = Destination.parse(address, config[address])
-      if uri.scheme == 'https' && !config[Destination::OPTIONS.fetch(address).first]
-        invalid!('Enable certificate verification before activating an HTTPS destination')
-      end
-
-      Destination.identity(address, config[address])
     end
 
     def validate_credentials(address, config)
