@@ -13,7 +13,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
   DOWNSTREAM = { opnsense_interface_addr: :opnsense_skip, qbit_addr: :qbit_skip }.freeze
   SOURCE_SETTINGS = (Service::Settings.keys -
     DOWNSTREAM.flat_map { |address, skip| Service::IntegrationDestinations.keys(address) - [skip] }).freeze
-  Observation = Data.define(:port, :generation, :expires_at)
+  Observation = Data.define(:port, :generation, :expires_at, :poll_number)
   Downstream = Struct.new(:config, :capture_error, :startup_revision, :retry_at)
   private_constant :WORKER_LOCK, :RETRY_DELAY, :DOWNSTREAM, :SOURCE_SETTINGS, :Observation, :Downstream
 
@@ -129,6 +129,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
   end
 
   def reconcile_proton_port(observation)
+    @downstream_log_context = [Thread.current, observation.poll_number]
     @reconciling_generation = observation.generation
     synchronize_port(observation.port)
     Framework::Events.publish(:status_changed)
@@ -136,6 +137,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
     log_error('Downstream synchronization', e)
   ensure
     @reconciling_generation = nil
+    @downstream_log_context = nil
   end
 
   def lifecycle = Framework::Lifecycle::INSTANCE
@@ -253,12 +255,12 @@ class Qbop # rubocop:disable Metrics/ClassLength
 
   def log_startup
     @logger.info("starting qbop #{@config[:script_version]} (#{@config[:commit_sha]})")
-    @logger.info("the tool will loop every #{poll_interval} seconds")
-    @logger.info('----------')
+    @logger.info("Polling #{port_source_label} every #{poll_interval} seconds")
   end
 
   def run_loop_iteration(started_at = monotonic_now)
-    @logger.info("start of loop (#{@config[:script_version]})")
+    @poll_number = @poll_number.to_i + 1
+    @logger.info("---------- #{port_source_label} poll ##{@poll_number} ----------")
     synchronize_from_port_source(started_at)
   rescue Service::Proton::ConfigurationError, Service::IntegrationSynchronization::ConfigurationChanged => e
     @proton_observation = nil if @proton_observations
@@ -267,12 +269,10 @@ class Qbop # rubocop:disable Metrics/ClassLength
   ensure
     # Failed checks can make the time-based connection indicators stale.
     Framework::Events.publish(:status_changed)
-    @logger.info('end of loop')
   end
 
   def log_poll_wait(interval)
-    @logger.info("sleeping for up to #{interval} seconds...")
-    @logger.info('----------')
+    @logger.info("Next #{port_source_label} poll in up to #{interval} seconds")
   end
 
   def synchronize_from_port_source(started_at)
@@ -288,13 +288,14 @@ class Qbop # rubocop:disable Metrics/ClassLength
     port
   end
 
-  def offer_proton_port(port, started_at)
+  def offer_proton_port(port, started_at) # rubocop:disable Metrics/MethodLength
     # Keep an in-flight observation eligible through renewals of the same
     # mapping. Losing the mapping or changing ports permanently supersedes it.
     if port
       previous = @proton_observation
       generation = previous&.port == port ? previous.generation : Object.new.freeze
-      @proton_observation = Observation.new(port:, generation:, expires_at: started_at + Service::Proton::LEASE_SECONDS)
+      @proton_observation = Observation.new(port:, generation:, expires_at: started_at + Service::Proton::LEASE_SECONDS,
+                                            poll_number: @poll_number)
       health.observed(port, at: started_at, generation:)
     else
       @proton_observation = nil
@@ -392,7 +393,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
 
   def handle_opnsense(forwarded_port, source: nil)
     if @helpers.true?(@config[:opnsense_skip])
-      @logger.info('OPNsense check skipped')
+      log_sync(:info, 'OPNsense check skipped')
       return
     end
 
@@ -497,7 +498,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
 
   def handle_qbit(forwarded_port, source: nil) # rubocop:disable Metrics/MethodLength
     if @helpers.true?(@config[:qbit_skip])
-      @logger.info('qBit check skipped')
+      log_sync(:info, 'qBit check skipped')
       return
     end
 
@@ -530,21 +531,22 @@ class Qbop # rubocop:disable Metrics/ClassLength
     forwarded_port = forwarded_port.to_i
 
     unless valid_forwarded_port?(forwarded_port)
-      @logger.info("#{source_name} rejected #{port_source_label}'s forwarded port " \
-                   'as it is not within a valid range of 1-65535')
+      log_sync(:info, "#{source_name} rejected #{port_source_label}'s forwarded port " \
+                      'as it is not within a valid range of 1-65535')
       return false
     end
 
     if current_port != forwarded_port
       source_data.increment_attempt
       source_data.change if source_data.attempt >= @config[:required_attempts]
-      @logger.info("#{source_name} port #{current_port} does not match #{port_source_label} forwarded port #{forwarded_port}. Attempt #{source_data.attempt} of #{@config[:required_attempts]}.") # rubocop:disable Layout/LineLength
+      log_sync(:info, "#{source_name} port #{current_port} does not match #{port_source_label} forwarded port " \
+                      "#{forwarded_port}. Attempt #{source_data.attempt} of #{@config[:required_attempts]}.")
       return source_data.change?
     end
 
     source_data.reset_change if source_data.change?
     source_data.reset_attempt if source_data.attempt != 0
-    @logger.info("#{source_name} port #{current_port} matches #{port_source_label} forwarded port #{forwarded_port}")
+    log_sync(:info, "#{source_name} port #{current_port} matches #{port_source_label} forwarded port #{forwarded_port}")
     source_data.set_current_port(forwarded_port) if forwarded_port != source_data.get_current_port
     source_data.set_updated_at unless source_data.updated?
     source_data.set_same_port
@@ -571,7 +573,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
     perform_sync_write('opnsense', forwarded_port) { @opnsense.set_alias_value(forwarded_port, uuid) }
     opnsense_transaction { @opnsense_data.confirm_opnsense_save(forwarded_port, previously_unresolved:) }
 
-    @logger.info("OPNsense saved alias port #{forwarded_port}")
+    log_sync(:info, "OPNsense saved alias port #{forwarded_port}")
     apply_opnsense_changes(forwarded_port, uuid, admitted: true)
   end
 
@@ -603,7 +605,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
     @opnsense_completion = nil
     @opnsense_retry = nil
     mark_reconciled(:opnsense, port)
-    @logger.info('OPNsense acknowledged reconfigure and saved alias readback matched')
+    log_sync(:info, 'OPNsense acknowledged reconfigure and saved alias readback matched')
   end
 
   def complete_opnsense_apply(forwarded_port)
@@ -672,13 +674,13 @@ class Qbop # rubocop:disable Metrics/ClassLength
 
     if status != 200
       PortTransition.mark_error('qbit', forwarded_port, source_name: @port_source.name)
-      @logger.error("qBit port was not updated - #{Service::IntegrationError.http_failure(status)}")
+      log_sync(:error, "qBit port was not updated - #{Service::IntegrationError.http_failure(status)}")
       return
     end
 
     @qbit_data.transaction { mark_source_updated(@qbit_data, forwarded_port, 'qbit') }
     mark_reconciled(:qbit, forwarded_port)
-    @logger.info("qBit port has been updated to #{forwarded_port}")
+    log_sync(:info, "qBit port has been updated to #{forwarded_port}")
   end
 
   def mark_reconciled(target, port)
@@ -723,7 +725,14 @@ class Qbop # rubocop:disable Metrics/ClassLength
   end
 
   def log_error(source_name, error)
-    @logger.error("#{source_name} has returned an error:")
-    @logger.error(Service::IntegrationError.describe(error))
+    log_sync(:error, "#{source_name} has returned an error:")
+    log_sync(:error, Service::IntegrationError.describe(error))
+  end
+
+  def log_sync(severity, message)
+    # The source can log while downstream is still handling an earlier observation.
+    thread, poll_number = @downstream_log_context
+    message = "[Proton downstream from poll ##{poll_number}] #{message}" if thread == Thread.current && poll_number
+    @logger.public_send(severity, message)
   end
 end

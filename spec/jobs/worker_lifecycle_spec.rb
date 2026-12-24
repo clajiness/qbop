@@ -208,7 +208,7 @@ RSpec.describe 'Synchronization worker lifecycle' do # rubocop:disable Metrics/B
       expect(Service::Qbit).not_to have_received(:new)
       expect(binding.refresh.value).to eq('["private binding data"]')
       expect(helpers).to have_received(:bind_integration!).exactly(enabled ? 1 : 0).times
-      diagnostic = 'Integration destination record is unreadable'
+      diagnostic = /\[Proton downstream from poll #1\] Integration destination record is unreadable/
       expect(logger).to have_received(:error).with(diagnostic).exactly(enabled ? 1 : 0).times
       expect(logger).not_to have_received(:error).with(/private binding data/)
     end
@@ -337,6 +337,108 @@ RSpec.describe 'Synchronization worker lifecycle' do # rubocop:disable Metrics/B
       job.send(:poll_once, tick)
       job.send(:reconcile_proton_port, queue.pop(true))
       health.status(runtime_config).last
+    end
+  end
+
+  context 'poll logs' do # rubocop:disable Metrics/BlockLength
+    let(:logger) { Service::EventLogger.new(File.join(@log_directory, 'log', 'qbop.log')) }
+
+    around do |example|
+      Dir.mktmpdir do |directory|
+        @log_directory = directory
+        Dir.mkdir(File.join(directory, 'log'))
+        example.run
+      end
+    end
+
+    after { logger.close }
+
+    def presented_logs(reverse)
+      Dir.chdir(@log_directory) { helpers.log_lines_to_a(50, reverse).map(&:chomp) }
+    end
+
+    def expect_log_entries(*entries) # rubocop:disable Metrics/AbcSize,Metrics/MethodLength
+      ascending = presented_logs(false)
+      descending = presented_logs(true)
+      expect(descending).to eq(ascending.reverse)
+      format = /\A[IE], \[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+) #\d+\]\s+(INFO|ERROR) -- : /
+      logs = ascending.reject { |line| line.start_with?('# Logfile created') }
+      expect(logs).to all(match(format))
+      timestamps = logs.map { |line| line[format, 1] }
+      expect(timestamps).to eq(timestamps.sort)
+      # The startup entries precede the first dashed separator.
+      expected = entries.map do |entry|
+        severity = entry.match?(/has returned an error:|connection timed out/) ? 'ERROR' : 'INFO'
+        "#{severity} -- : #{entry}"
+      end
+      expect(logs.drop(2).map { |line| line.split('] ', 2).last.strip }).to eq(expected)
+    end
+
+    it 'keeps Gluetun downstream errors and the wait message inside their poll' do
+      config.merge!(port_source: 'gluetun', gluetun_addr: 'http://gluetun.test', qbit_skip: 'false')
+      allow(Service::PortSource).to receive(:build).and_call_original
+      stub_request(:get, 'http://gluetun.test/v1/portforward').to_return(body: '{"port":23456}')
+      polls = 0
+      allow(lifecycle).to receive(:wait_until) { lifecycle.shutdown if (polls += 1) == 2 }
+      allow(qbit).to receive(:qbt_app_preferences).and_invoke(
+        -> { raise Service::IntegrationError.safe('connection timed out') }, -> { 23_456 }
+      )
+
+      job.perform
+
+      expect_log_entries(
+        '---------- Gluetun poll #1 ----------',
+        'Gluetun returned the new forwarded port 23456', 'OPNsense check skipped',
+        'qBit has returned an error:', 'connection timed out', 'Next Gluetun poll in up to 45 seconds',
+        '---------- Gluetun poll #2 ----------',
+        'Gluetun returned the forwarded port 23456', 'OPNsense check skipped',
+        'qBit port 23456 matches Gluetun forwarded port 23456', 'Next Gluetun poll in up to 45 seconds'
+      )
+    end
+
+    it 'identifies delayed Proton downstream entries after the next renewal' do # rubocop:disable Metrics/BlockLength
+      config[:opnsense_skip] = 'false'
+      read_started = Queue.new
+      finish_read = Queue.new
+      reconciled = Queue.new
+      now = 100
+      allow(Framework::Lifecycle).to receive(:clock) { now }
+      delayed_read = lambda do
+        read_started << true
+        take(finish_read)
+        raise Service::IntegrationError.safe('connection timed out')
+      end
+      allow(opnsense).to receive(:get_alias_uuid).and_invoke(delayed_read, -> { 'alias-id' })
+      allow(opnsense).to receive_messages(get_alias_value: 23_456,
+                                          apply_changes: double(status: 200, body: '{"status":"ok"}'))
+      allow(job).to receive(:reconcile_proton_port).and_wrap_original do |original, observation|
+        original.call(observation)
+        reconciled << true
+      end
+      allow(lifecycle).to receive(:wait_until) do |deadline|
+        if now == 100
+          take(read_started)
+          now = deadline
+        else
+          finish_read << true
+          2.times { take(reconciled) }
+          lifecycle.shutdown
+        end
+      end
+
+      job.perform
+
+      expect_log_entries(
+        '---------- Proton poll #1 ----------', 'Proton returned the new forwarded port 23456',
+        'Next Proton poll in up to 45 seconds',
+        '---------- Proton poll #2 ----------', 'Proton returned the forwarded port 23456',
+        'Next Proton poll in up to 45 seconds',
+        '[Proton downstream from poll #1] OPNsense has returned an error:',
+        '[Proton downstream from poll #1] connection timed out',
+        '[Proton downstream from poll #1] qBit check skipped',
+        '[Proton downstream from poll #2] OPNsense acknowledged reconfigure and saved alias readback matched',
+        '[Proton downstream from poll #2] qBit check skipped'
+      )
     end
   end
 

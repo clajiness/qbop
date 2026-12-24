@@ -73,7 +73,7 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
   context 'downstream HTTP failures' do
     before { stub_downstream_requests }
 
-    it 'reports OPNsense 401 and qBittorrent 403 before parsing either body and retries on the next loop' do
+    it 'reports OPNsense 401 and qBittorrent 403 before parsing either body and retries on the next poll' do
       @alias_read.to_return(status: 401, body: 'private-denial')
       @preferences.to_return(status: 403, body: 'private-denial')
       2.times { job.send(:run_loop_iteration) }
@@ -81,7 +81,7 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
       expect(@alias_read).to have_been_requested.twice
       expect(@preferences).to have_been_requested.twice
       expect(output.string).to include('OPNsense has returned an error', 'HTTP 401', 'qBit has returned an error',
-                                       'HTTP 403', 'check credentials', 'end of loop')
+                                       'HTTP 403', 'check credentials')
       expect(output.string).not_to include('invalid JSON', 'private-', 'Bearer', 'Authorization')
       expect(Source[name: 'opnsense'].get_last_checked).to be_nil
       expect(Source[name: 'qbit'].get_last_checked).to be_nil
@@ -92,7 +92,7 @@ RSpec.describe 'Encrypted credentials in Qbop startup and job logs' do # rubocop
       @preferences.to_raise(Faraday::TimeoutError.new('Bearer private-token'))
       job.send(:run_loop_iteration)
 
-      expect(output.string).to include('connection failed', 'connection timed out', 'end of loop')
+      expect(output.string).to include('connection failed', 'connection timed out')
       expect(output.string).not_to include('private-', 'Bearer')
     end
   end
