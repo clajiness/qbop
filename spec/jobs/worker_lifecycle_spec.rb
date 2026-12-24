@@ -208,7 +208,7 @@ RSpec.describe 'Synchronization worker lifecycle' do # rubocop:disable Metrics/B
       expect(Service::Qbit).not_to have_received(:new)
       expect(binding.refresh.value).to eq('["private binding data"]')
       expect(helpers).to have_received(:bind_integration!).exactly(enabled ? 1 : 0).times
-      diagnostic = /\[Proton downstream from poll #1\] Integration destination record is unreadable/
+      diagnostic = /\[Proton poll #1\] Integration destination record is unreadable/
       expect(logger).to have_received(:error).with(diagnostic).exactly(enabled ? 1 : 0).times
       expect(logger).not_to have_received(:error).with(/private binding data/)
     end
@@ -433,11 +433,11 @@ RSpec.describe 'Synchronization worker lifecycle' do # rubocop:disable Metrics/B
         'Next Proton poll in up to 45 seconds',
         '---------- Proton poll #2 ----------', 'Proton returned the forwarded port 23456',
         'Next Proton poll in up to 45 seconds',
-        '[Proton downstream from poll #1] OPNsense has returned an error:',
-        '[Proton downstream from poll #1] connection timed out',
-        '[Proton downstream from poll #1] qBit check skipped',
-        '[Proton downstream from poll #2] OPNsense acknowledged reconfigure and saved alias readback matched',
-        '[Proton downstream from poll #2] qBit check skipped'
+        '[Proton poll #1] OPNsense has returned an error:',
+        '[Proton poll #1] connection timed out',
+        '[Proton poll #1] qBit check skipped',
+        '[Proton poll #2] OPNsense acknowledged reconfigure and saved alias readback matched',
+        '[Proton poll #2] qBit check skipped'
       )
     end
   end

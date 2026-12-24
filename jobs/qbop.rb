@@ -732,7 +732,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
   def log_sync(severity, message)
     # The source can log while downstream is still handling an earlier observation.
     thread, poll_number = @downstream_log_context
-    message = "[Proton downstream from poll ##{poll_number}] #{message}" if thread == Thread.current && poll_number
+    message = "[Proton poll ##{poll_number}] #{message}" if thread == Thread.current && poll_number
     @logger.public_send(severity, message)
   end
 end
