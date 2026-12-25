@@ -56,11 +56,13 @@ qbop keeps the forwarded port from ProtonVPN or Gluetun in sync with an OPNsense
    docker compose restart qbop
    ```
 
-The UI stays available while synchronization is being configured. The dashboard uses the same readiness checks as the [authenticated health endpoint](#api). Green means the source observation or integration reconciliation is current, red means attention is needed, and gray means the integration is disabled.
+The UI stays available while synchronization is being configured. The dashboard uses the same readiness checks as the [authenticated health endpoint](#api). Green means qbop has a fresh forwarded port, has reconciled the saved OPNsense alias, or has synchronized qBittorrent, depending on the row. Red means that check is unready. Gray means the integration is disabled.
+
+Unready rows show a status message and a **View logs** link. The source row can report worker startup, retries, configuration problems, a stopped worker, or a stale forwarded port. Integration rows show when reconciliation is waiting, pending, or failed. If a saved source or integration enablement change requires a restart, the dashboard shows a notice and continues to display readiness for the running configuration.
 
 ## Installation
 
-The [Compose sample](docker-compose/docker-compose.yml) uses [`ghcr.io/clajiness/qbop:latest`](https://github.com/clajiness/qbop/pkgs/container/qbop). The `latest` tag tracks stable releases and will pick up v4.0.0 once its image is published. Use `main` or a [branch tag](docs/image-publishing.md#development-branch-names) to select a development build.
+The [Compose sample](docker-compose/docker-compose.yml) uses [`ghcr.io/clajiness/qbop:latest`](https://github.com/clajiness/qbop/pkgs/container/qbop). The `latest` tag tracks the current stable image. Use `main` or a [branch tag](docs/image-publishing.md#development-branch-names) to select a development build.
 
 The sample enables local browser sign-in and mounts named volumes at `/opt/qbop/data/` and `/opt/qbop/log/`. Keep the data volume across container replacements to retain the database, session secret, and settings encryption key.
 
@@ -75,7 +77,7 @@ Docker checks process liveness with `GET /healthz` over container loopback. A su
 
 ### Updating qbop
 
-Before upgrading from v3.7.3, review the planned [v4.0.0 release notes](docs/releases/v4.0.0.md) for breaking changes, migration requirements, and rollback. For earlier versions, see [Upgrading and recovery](docs/upgrading.md).
+Before upgrading from v3.7.3, review the [v4.0.0 release notes](docs/releases/v4.0.0.md) for breaking changes, migration requirements, and rollback. For earlier versions, see [Upgrading and recovery](docs/upgrading.md).
 
 1. Schedule the replacement outside a WireGuard import. Run `docker compose stop qbop` **before** backing up the entire data volume, including SQLite sidecars and both secret files. Back up your Compose and ENV files and record the previous image tag or digest.
 2. Update the image reference if pinned. Bring over `cap_drop`, `security_opt`, `read_only`, `tmpfs`, and `stop_grace_period: 16m` from the sample. Keep your existing mounts.
@@ -95,7 +97,7 @@ Use the host mapping for container UID/GID `1234:1234`, directory mode `0700`, a
 
 ### Image tags
 
-Major and minor tags track their stable release lines. When v4.0.0 is published, the corresponding tags will be `v4`, `v4.0`, and `v4.0.0`. Use an immutable `build-<commit-sha12>-<run-id>-<attempt>` tag or an image digest to pin a validated build. Legacy `v2` and `sha-<commit-sha12>` tags remain available.
+Major and minor tags track their stable release lines. The major, minor, and patch tags associated with v4.0.0 are `v4`, `v4.0`, and `v4.0.0`. Use an immutable `build-<commit-sha12>-<run-id>-<attempt>` tag or an image digest to pin a validated build. Legacy `v2` and `sha-<commit-sha12>` tags remain available.
 
 ### Automated container security rebuilds
 
