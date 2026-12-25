@@ -2,6 +2,7 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
   CLEANUP_TABLES = %i[
     settings
     api_keys
+    account_active_session_keys
     account_oidc_identities
     account_password_hashes
     accounts
@@ -25,6 +26,31 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
     initialize_database unless @database
     clear_tables
     Service::SynchronizationConfiguration.reset if defined?(Service::SynchronizationConfiguration)
+    Service::IntegrationSynchronization.stop if defined?(Service::IntegrationSynchronization)
+  end
+
+  def self.with_file_database(path)
+    database = Sequel.sqlite(path)
+    Sequel.extension :migration
+    Sequel::Migrator.run(database, File.expand_path('../../db/migrate', __dir__))
+    set_datasets(database)
+    yield database
+  ensure
+    set_datasets(@database)
+    database&.disconnect
+  end
+
+  def self.observe_opnsense_status!
+    settings = Service::Settings.new
+    settings.set(:opnsense_interface_addr, 'https://status.test') unless settings.value(:opnsense_interface_addr)
+    settings.set(:opnsense_alias_name, 'status_alias') unless settings.value(:opnsense_alias_name)
+    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target.select_opnsense_target('observed-fixture-target')
+    scope = Service::SynchronizationConfiguration.opnsense_alias_scope(
+      settings.integration_destination(:opnsense_interface_addr), settings.value(:opnsense_alias_name)
+    )
+    Service::SynchronizationConfiguration.observe_opnsense(scope, target.counter.opnsense_target)
+    target
   end
 
   def self.initialize_database
@@ -35,10 +61,18 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
     Sequel::Model.plugin :update_or_create
 
     create_tables
+    create_active_sessions
     load_models
     set_datasets
   end
   private_class_method :initialize_database
+
+  def self.create_active_sessions
+    Sequel.extension :migration
+    Sequel::Migrator.run(DB, File.expand_path('../../db/migrate', __dir__), current: 10)
+    DB.drop_table(:schema_info)
+  end
+  private_class_method :create_active_sessions
 
   def self.clear_tables
     DB.transaction do
@@ -146,7 +180,7 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
     MODEL_FILES.each { |model| require_relative "../../models/#{model}" }
   end
 
-  def self.set_datasets # rubocop:disable Metrics/MethodLength
+  def self.set_datasets(database = DB) # rubocop:disable Metrics/MethodLength
     {
       Counter => :counters,
       ApiKey => :api_keys,
@@ -156,7 +190,10 @@ module SpecDatabase # rubocop:disable Metrics/ModuleLength
       Setting => :settings,
       Stat => :stats
     }.each do |model, table|
-      model.set_dataset(DB[table])
+      model.set_dataset(database[table])
+      # Sequel caches the associated dataset in the reflection, which would
+      # otherwise leave the file-backed tests reading from the in-memory DB.
+      model.association_reflections.each_value { |reflection| reflection[:cache]&.clear }
     end
   end
 end

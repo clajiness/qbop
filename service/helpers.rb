@@ -1,6 +1,7 @@
 require 'time'
+require 'ipaddr'
 require_relative 'event_logger'
-require_relative 'gluetun_url'
+require_relative 'diagnostic_url'
 require_relative 'settings'
 
 module Service
@@ -8,10 +9,17 @@ module Service
   # and parsing specific configuration values used in the application.
   class Helpers # rubocop:disable Metrics/ClassLength
     HISTORY_PAGE_SIZES = [25, 50, 100].freeze
-    PUBLIC_IP_PROVIDERS = %w[akamai cloudflare google opendns].freeze
+    WIREGUARD_PUBLIC_KEY_FORMAT = %r{\A[A-Za-z0-9+/]{43}=\z}
+    PUBLIC_IP_LOOKUP_ERROR = 'error retrieving public ip'.freeze
+    PUBLIC_IP_PROVIDERS = {
+      'akamai' => %w[whoami.akamai.net. @ns1-1.akamaitech.net.],
+      'cloudflare' => %w[whoami.cloudflare ch txt @1.1.1.1],
+      'google' => %w[o-o.myaddr.l.google.com txt @ns1.google.com],
+      'opendns' => %w[myip.opendns.com @dns.opendns.com]
+    }.transform_values(&:freeze).freeze
 
-    def env_variables
-      Settings.keys.to_h { |key| [key, settings.value(key)] }.merge(
+    def env_variables(keys: Settings.keys)
+      keys.to_h { |key| [key, settings.value(key)] }.merge(
         script_version: app_version,
         commit_sha: commit_sha,
         web_auth_enabled: ENV['WEB_AUTH_ENABLED'] || 'true'
@@ -19,13 +27,32 @@ module Service
     end
 
     # WireGuard tools use only the OPNsense connection, independent of synchronization settings.
-    def wireguard_config
-      {
-        opnsense_interface_addr: settings.value(:opnsense_interface_addr),
-        opnsense_ssl_verify: settings.value(:opnsense_ssl_verify),
-        opnsense_api_key: settings.value(:opnsense_api_key),
-        opnsense_api_secret: settings.value(:opnsense_api_secret)
-      }
+    def wireguard_config(expected_revision: nil, require_enabled: false)
+      wireguard_connection(expected_revision:, require_enabled:).first
+    end
+
+    def with_wireguard_config(expected_revision:)
+      IntegrationSynchronization.exclusive(IntegrationSynchronization::OPNSENSE) do
+        yield wireguard_config(expected_revision:, require_enabled: true)
+      end
+    end
+
+    def wireguard_connection(expected_revision: nil, require_enabled: false)
+      disabled_by = :opnsense_skip if require_enabled
+      config, revision = settings.integration_connection(:opnsense_interface_addr, expected_revision:, disabled_by:)
+      [config.slice(:opnsense_interface_addr, :opnsense_ssl_verify, :opnsense_api_key, :opnsense_api_secret), revision]
+    end
+
+    def bind_integration!(address, config)
+      settings.bind_integration!(address, config)
+    end
+
+    def integration_revision(address)
+      settings.integration_revision(address)
+    end
+
+    def integration_connection(address, expected_revision:)
+      settings.integration_connection(address, expected_revision:).first
     end
 
     def format_ui_mode(ui_mode)
@@ -104,11 +131,7 @@ module Service
     end
 
     def redact_url_credentials(url)
-      uri = GluetunUrl.parse(url)
-      uri.userinfo = '***' if uri.userinfo
-      uri.to_s
-    rescue URI::InvalidURIError, GluetunUrl::InvalidBaseUrl
-      '[invalid URL]'
+      DiagnosticUrl.redact(url)
     end
 
     def get_db_version
@@ -202,35 +225,30 @@ module Service
     end
 
     def generate_wg_public_key(private_key)
-      stdout, stderr = Open3.capture3(
+      stdout, _, status = Open3.capture3(
         'wg', 'pubkey', stdin_data: "#{private_key}\n"
       )
 
-      stdout.empty? ? stderr.chomp : stdout.chomp
+      key = stdout.chomp
+      return key if status&.success? && key != private_key && WIREGUARD_PUBLIC_KEY_FORMAT.match?(key)
+
+      'error generating public key'
     rescue StandardError
       'error generating public key'
     end
 
-    def get_public_ip(provider) # rubocop:disable Metrics/MethodLength,Metrics/CyclomaticComplexity
-      provider = public_ip_provider(provider)
-      return 'unknown provider' unless provider
+    def get_public_ip(provider)
+      args = PUBLIC_IP_PROVIDERS[public_ip_provider(provider)]
+      return 'unknown provider' unless args
 
-      case provider
-      when 'akamai'
-        stdout, stderr = Open3.capture3('timeout', '5', 'dig', 'whoami.akamai.net.', '@ns1-1.akamaitech.net.', '+short')
-      when 'cloudflare'
-        stdout, stderr = Open3.capture3('timeout', '5', 'dig', 'whoami.cloudflare', 'ch', 'txt', '@1.1.1.1', '+short')
-      when 'google'
-        stdout, stderr = Open3.capture3(
-          'timeout', '5', 'dig', 'o-o.myaddr.l.google.com', 'txt', '@ns1.google.com', '+short'
-        )
-      when 'opendns'
-        stdout, stderr = Open3.capture3('timeout', '5', 'dig', 'myip.opendns.com', '@dns.opendns.com', '+short')
-      end
+      stdout, _, status = Open3.capture3('timeout', '5', 'dig', *args, '+short')
+      return PUBLIC_IP_LOOKUP_ERROR unless status.success?
 
-      stdout.empty? ? stderr&.tr('"', '') : stdout&.tr('"', '')
+      address = stdout.tr('"', '')
+      IPAddr.new(address.strip)
+      address
     rescue StandardError
-      'error retrieving public ip'
+      PUBLIC_IP_LOOKUP_ERROR
     end
 
     def public_ip_provider(provider)
@@ -239,21 +257,19 @@ module Service
     end
 
     def logger_instance
-      default = EventLogger.new('log/qbop.log', 10, 5_120_000)
-
-      if true?(settings.value(:log_to_stdout))
-        Logger.new($stdout)
-      else
-        default
-      end
-    rescue StandardError
-      default
+      stdout_logger || EventLogger.new('log/qbop.log', 10, 5_120_000)
     end
 
     private
 
     def settings
       @settings ||= Settings.new
+    end
+
+    def stdout_logger
+      Logger.new($stdout) if true?(settings.value(:log_to_stdout))
+    rescue StandardError
+      nil
     end
 
     def tail_lines(path, line_limit)

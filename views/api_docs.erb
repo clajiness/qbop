@@ -16,6 +16,7 @@
   <br>
 
   <p>set <code>QBOP_URL</code> to the qbop origin and <code>QBOP_API_KEY</code> to a complete <code>qbop_...</code> secret before using the examples. responses are JSON. a missing, malformed, or revoked key returns <code>401</code> with <code>{"error":"unauthorized"}</code>.</p>
+  <p>stats, health, notifications, about, logs, history, and public IP lookup require <code>read</code>. target discovery, configuration import, and public-key derivation require <code>wireguard</code>. a key with <code>both</code> can use all these endpoints. a valid key without the required scope receives <code>403</code> with <code>{"error":"insufficient scope"}</code>. during shutdown, any endpoint can return <code>503</code>.</p>
 </section>
 
 <hr>
@@ -26,6 +27,8 @@
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/stats</code></legend>
     <p>returns current port, connection state, check/change times, and longest time on the same port for the selected port source, opnsense, and qbittorrent. <code>port_source</code> identifies the active source. legacy <code>protonvpn</code> and record <code>proton</code> keys represent that selected source for compatibility.</p>
+    <p>for opnsense, <code>current_port</code> shows the saved alias until the selected target has an acknowledged configuration update. it can lag later saved changes while an apply is pending. before a usable read of the configured target, <code>current_port</code> is <code>0</code>. the running firewall port is unknown.</p>
+    <p><code>records.longest_time_on_same_port.opnsense</code> is the historical maximum in seconds. qbop retains this record across opnsense destination and alias changes.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
   -H "Authorization: Bearer $QBOP_API_KEY" \
@@ -43,20 +46,21 @@
   },
   "records": {"longest_time_on_same_port": {"proton": 3600, "opnsense": 3600, "qbit": 3600}}
 }</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>403</code> for insufficient scope</p>
   </fieldset>
   <br>
 
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/health</code></legend>
     <p>returns an http status for each integration. disabled opnsense or qbittorrent integrations are reported as <code>"skipped"</code>.</p>
+    <p>opnsense health requires recent reconciliation of the current forwarded port under the alias acknowledgment contract. the running firewall port is unknown.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
   -H "Authorization: Bearer $QBOP_API_KEY" \
   "$QBOP_URL/api/health"</code></pre>
-    <pre><code>{"port_source":"proton","health":{"protonvpn":200,"opnsense":200,"qbit":"skipped"}}</code></pre>
+    <pre><code>{"port_source":"proton","worker":"running","health":{"protonvpn":200,"opnsense":200,"qbit":"skipped"}}</code></pre>
     <p>the legacy <code>protonvpn</code> key reports the selected port source, identified by <code>port_source</code>.</p>
-    <p><strong>status:</strong> <code>200</code> when all enabled services are healthy, <code>503</code> when any enabled service is stale, <code>401</code></p>
+    <p><strong>status:</strong> <code>200</code> when the worker is running and enabled services are synchronized, <code>503</code> when synchronization is unavailable or stale, <code>401</code>, <code>403</code> for insufficient scope</p>
   </fieldset>
   <br>
 
@@ -68,13 +72,14 @@
   -H "Authorization: Bearer $QBOP_API_KEY" \
   "$QBOP_URL/api/notifications"</code></pre>
     <pre><code>{"notifications":{"name":"update_available","info":"v3.1.0","active":true}}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>403</code> for insufficient scope</p>
   </fieldset>
   <br>
 
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/about</code></legend>
-    <p>returns build, schema, ruby, uptime, and non-secret configuration information. configured credentials are masked.</p>
+    <p>returns build, schema, ruby, uptime, and non-secret configuration information. integration credentials, including <code>qbit_user</code>, always appear as <code>***</code>. integration URLs hide embedded credentials.</p>
+    <p><code>tls_verification</code> shows <code>configured</code> and <code>running</code> for <code>gluetun_ssl_verify</code>, <code>opn_ssl_verify</code>, and <code>qbit_ssl_verify</code>. Configured values come from ENV, saved Settings, or the default of <code>true</code>. Running values describe an active worker HTTPS client and are <code>null</code> when there is no such client. The same flags in <code>env_variables</code> stay boolean and use the running value when available or the configured value otherwise.</p>
     <p><code>opn_alias_name</code> reports the effective opnsense alias: a populated <code>OPN_ALIAS_NAME</code> takes precedence, otherwise <code>OPN_PROTON_ALIAS_NAME</code> is used. the legacy <code>opn_proton_alias_name</code> field remains available with its configured value.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
@@ -82,9 +87,9 @@
   "$QBOP_URL/api/about"</code></pre>
     <pre><code>{
   "about": {"app_version":"v3.0.0","commit_sha":"...","schema_version":7,"uptime":3600},
-  "env_variables": {"opn_api_key":"***","opn_api_secret":"***","qbit_pass":"***"}
+  "env_variables": {"opn_api_key":"***","opn_api_secret":"***","qbit_user":"***","qbit_pass":"***"}
 }</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>403</code> for insufficient scope</p>
   </fieldset>
 </section>
 
@@ -104,13 +109,14 @@
   -H "Authorization: Bearer $QBOP_API_KEY" \
   "$QBOP_URL/api/logs?lines=100&amp;direction=desc"</code></pre>
     <pre><code>{"log_lines":["newest line","older line"]}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>403</code> for insufficient scope</p>
   </fieldset>
   <br>
 
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/history</code></legend>
     <p>returns port transitions in reverse chronological order with their <code>source</code> identity and opnsense and qbittorrent synchronization status. existing transitions remain associated with proton.</p>
+    <p>opnsense timestamps in history record completed configuration work. for new opnsense reconciliation, the compatibility fields <code>status: "synced"</code> and <code>synced_at</code> record an acknowledged reconfigure and matching saved alias readback. the running firewall port is unknown.</p>
     <ul>
       <li><code>page</code> — optional positive integer; defaults to <code>1</code>.</li>
       <li><code>per_page</code> — optional <code>25</code>, <code>50</code>, or <code>100</code>; defaults to <code>25</code>.</li>
@@ -130,7 +136,7 @@
   }],
   "pagination": {"total_records":1,"current_page":1,"per_page":25,"total_pages":1,"from":1,"to":1}
 }</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>403</code> for insufficient scope</p>
   </fieldset>
 </section>
 
@@ -150,19 +156,7 @@
   -d '{"private_key":"BASE64_WIREGUARD_PRIVATE_KEY"}' \
   "$QBOP_URL/api/tools/pubkey"</code></pre>
     <pre><code>{"public_key":"BASE64_WIREGUARD_PUBLIC_KEY"}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>422</code> for a missing, malformed, or unusable key</p>
-  </fieldset>
-  <br>
-
-  <fieldset class="api-endpoint">
-    <legend><strong>GET</strong> <code>/api/tools/pubkey</code> — deprecated</legend>
-    <p>compatibility endpoint that accepts the wireguard private key in the <code>private-key</code> query parameter. use the POST endpoint so private key material is sent in the request body.</p>
-    <pre><code>curl --fail-with-body \
-  -H "Authorization: Bearer $QBOP_API_KEY" \
-  --get --data-urlencode "private-key=BASE64_WIREGUARD_PRIVATE_KEY" \
-  "$QBOP_URL/api/tools/pubkey"</code></pre>
-    <pre><code>{"public_key":"BASE64_WIREGUARD_PUBLIC_KEY"}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>400</code> for malformed JSON, <code>401</code>, <code>403</code> for insufficient scope, <code>413</code> if the request body exceeds the server limit, <code>415</code> for an unsupported content type, <code>422</code> for a missing, malformed, or unusable private key</p>
   </fieldset>
   <br>
 
@@ -174,24 +168,25 @@
   -H "Authorization: Bearer $QBOP_API_KEY" \
   "$QBOP_URL/api/tools/public-ip?service=cloudflare"</code></pre>
     <pre><code>{"service":"cloudflare","public_ip":"203.0.113.10"}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code>. an unsupported provider is described in the <code>public_ip</code> value.</p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>403</code> for insufficient scope. an unsupported provider is described in the <code>public_ip</code> value.</p>
   </fieldset>
   <br>
 
   <fieldset class="api-endpoint">
     <legend><strong>GET</strong> <code>/api/tools/wireguard-targets</code></legend>
-    <p>returns eligible opnsense wireguard instances and peers for use with the import endpoint.</p>
+    <p>lists candidate opnsense wireguard instances and peers. import verifies that your selected instance and peer are enabled and dedicated to each other.</p>
     <p><strong>parameters:</strong> none</p>
     <pre><code>curl --fail-with-body \
   -H "Authorization: Bearer $QBOP_API_KEY" \
   "$QBOP_URL/api/tools/wireguard-targets"</code></pre>
     <pre><code>{
+  "destination_revision": "...",
   "wireguard_targets": {
     "instances": [{"uuid":"...","name":"proton-instance","interface":"wg0"}],
     "peers": [{"uuid":"...","name":"proton-peer"}]
   }
 }</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>422</code> if targets cannot be loaded, <code>503</code> when <code>OPN_SKIP=true</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>403</code> for insufficient scope, <code>422</code> if targets cannot be loaded, <code>503</code> when <code>OPN_SKIP=true</code></p>
   </fieldset>
   <br>
 
@@ -199,9 +194,10 @@
     <legend><strong>POST</strong> <code>/api/tools/wireguard-import</code></legend>
     <p>imports a protonvpn wireguard configuration into a dedicated, enabled opnsense instance and peer. the rotation is synchronous and preserves opnsense-local DNS, gateway, routing, firewall, NAT, and interface settings.</p>
     <ul>
-      <li><code>config</code> — required protonvpn wireguard configuration text, at most 16 KiB.</li>
+      <li><code>config</code> — required protonvpn wireguard configuration text in the request body, at most 16 KiB. the bundled server limits the entire body to 128 KiB.</li>
       <li><code>instance_uuid</code> — required UUID from <code>/api/tools/wireguard-targets</code>.</li>
       <li><code>peer_uuid</code> — required UUID from <code>/api/tools/wireguard-targets</code>.</li>
+      <li><code>destination_revision</code> — required value from the same response as the selected targets.</li>
       <li><code>rename_peer</code> — optional boolean; when true, renames the peer from a valid proton server comment.</li>
     </ul>
     <pre><code>curl --fail-with-body \
@@ -214,11 +210,12 @@
   "config": "[Interface]\nPrivateKey = ...\n...",
   "instance_uuid": "11111111-1111-4111-8111-111111111111",
   "peer_uuid": "22222222-2222-4222-8222-222222222222",
+  "destination_revision": "...",
   "rename_peer": false
 }
 JSON</code></pre>
     <pre><code>{"wireguard_import":{"instance_name":"proton-instance","peer_name":"proton-peer"}}</code></pre>
-    <p><strong>status:</strong> <code>200</code>, <code>401</code>, <code>409</code> if another rotation is running, <code>422</code> for invalid input or a failed rotation, <code>503</code> when <code>OPN_SKIP=true</code></p>
+    <p><strong>status:</strong> <code>200</code>, <code>400</code> for malformed JSON, <code>401</code>, <code>403</code> for insufficient scope, <code>409</code> if the revision is stale or another rotation is running, <code>413</code> if the request body exceeds the server limit, <code>415</code> for an unsupported content type, <code>422</code> for invalid input or a failed rotation, <code>503</code> when <code>OPN_SKIP=true</code></p>
   </fieldset>
 </section>
 <br>

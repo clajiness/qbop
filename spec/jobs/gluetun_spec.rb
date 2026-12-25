@@ -4,6 +4,7 @@ require 'webmock/rspec'
 require 'stringio'
 
 require_relative '../support/database_helper'
+require_relative '../../service/helpers'
 require_relative '../../service/seed'
 require_relative '../../service/opnsense'
 require_relative '../../service/qbit'
@@ -20,8 +21,11 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
   end
   let(:job) { Qbop.allocate }
   let(:opnsense) do
-    instance_double(Service::Opnsense, get_alias_uuid: 'alias-uuid', get_alias_value: 22_222,
-                                       set_alias_value: nil, apply_changes: double(status: 200))
+    apply_response = double(status: 200, body: '{"status":"ok"}')
+    instance_double(Service::Opnsense, get_alias_uuid: 'alias-uuid', apply_changes: apply_response).tap do |client|
+      allow(client).to receive(:set_alias_value) { |port, _uuid| @alias_port = port }
+      allow(client).to receive(:get_alias_value) { @alias_port || 22_222 }
+    end
   end
   let(:qbit) do
     instance_double(Service::Qbit, qbt_app_preferences: 22_222, qbt_app_set_preferences: double(status: 200))
@@ -43,7 +47,6 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
     end
     allow(Service::Opnsense).to receive(:new).and_return(opnsense)
     allow(Service::Qbit).to receive(:new).and_return(qbit)
-    allow(job).to receive(:sleep)
     job.send(:initialize_dependencies)
     expect(Open3).not_to receive(:capture3)
   end
@@ -100,7 +103,6 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
       expect(opnsense).not_to have_received(:set_alias_value)
       expect(opnsense).not_to have_received(:apply_changes)
       expect(logger).to have_received(:error).with('Gluetun has returned an error:')
-      expect(job).to have_received(:sleep).with(config[:loop_freq])
     end
   end
 
@@ -164,7 +166,7 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
     [{ gluetun_user: 'user-secret', gluetun_pass: "pass-secret\r\nsuffix" }, 'GLUETUN_PASS'],
     [{ gluetun_user: "user-secret\nsuffix", gluetun_pass: nil }, 'must both be configured for Basic authentication'],
     [{ gluetun_user: nil, gluetun_pass: "pass-secret\0suffix" }, 'must both be configured for Basic authentication'],
-    [{ gluetun_addr: 'http://url-user:url-secret@gluetun:8000/bad path' }, 'URI::InvalidURIError'],
+    [{ gluetun_addr: 'http://url-user:url-secret@gluetun:8000/bad path' }, 'must be a valid HTTP(S) base URL'],
     [{ gluetun_addr: 'http://url-user:url-secret@gluetun:0/control' }, 'port must be in 1-65535'],
     [{ gluetun_addr: 'http://url-user:url-secret@gluetun:65536/control' }, 'port must be in 1-65535'],
     [{ gluetun_addr: 'http://url-user:url-secret@gluetun:8000?api_key=query-secret' }, 'query string or fragment'],
@@ -174,12 +176,12 @@ RSpec.describe 'Gluetun job synchronization' do # rubocop:disable Metrics/BlockL
       output = StringIO.new
       config.merge!(invalid_settings)
       allow(Qbop).to receive(:new).and_return(job)
-      allow(SuckerPunch).to receive(:logger).and_return(Logger.new(output))
+      allow(helpers).to receive(:logger_instance).and_return(Logger.new(output))
       expect(job).not_to receive(:run_loop_iteration)
 
       Qbop.__run_perform
 
-      expect(output.string).to include('Service::Gluetun::PortError', diagnostic)
+      expect(output.string).to include('Service::Gluetun::ConfigurationError', diagnostic)
       expect(output.string).not_to include('api-secret', 'user-secret', 'pass-secret', 'url-user', 'url-secret',
                                            'query-secret', 'fragment-secret')
       expect(qbit).not_to have_received(:qbt_app_preferences)

@@ -33,13 +33,29 @@ RSpec.describe 'Publisher command and runtime failures' do # rubocop:disable Met
       allow(verifier).to receive(:run).and_return('container')
       allow(verifier).to receive(:run).with('docker', 'exec', 'container', 'bundle', 'exec', 'ruby', '-e',
                                             ImagePublisher::RUNTIME_CHECK, '', 'x86_64-', 'main', 'a' * 40,
-                                            anything, anything)
+                                            anything, anything, 'legacy')
                                       .and_raise(ImagePublisher::Error, 'HTTP smoke test failed')
       expect(verifier).to receive(:run).with('docker', 'rm', '-fv', 'container')
       expect do
         verifier.smoke_container('local', 'amd64')
       end.to raise_error(ImagePublisher::Error, /HTTP smoke test failed/)
     end
+  end
+
+  it 'runs the hardened smoke test with the same isolation options as Compose' do
+    source_env = { 'SOURCE_DIR' => File.expand_path('../..', __dir__),
+                   'GITHUB_REF' => 'refs/heads/main', 'SOURCE_SHA' => 'a' * 40 }
+    verifier = ImagePublisher.new(env: source_env, output: StringIO.new)
+    allow(verifier).to receive(:run).and_return('container')
+    expect(verifier).to receive(:run).with('docker', 'run', '-d', '--platform', 'linux/arm64', '--network', 'none',
+                                           *ImagePublisher::ISOLATION_OPTIONS,
+                                           '-e', 'WEB_AUTH_ENABLED=false', '-e', 'OPN_SKIP=true',
+                                           '-e', 'QBIT_SKIP=true', 'local').and_return('container')
+    expect(verifier).to receive(:run).with('docker', 'exec', 'container', 'bundle', 'exec', 'ruby', '-e',
+                                           ImagePublisher::RUNTIME_CHECK, anything, 'aarch64-', 'main', 'a' * 40,
+                                           anything, anything, 'hardened')
+
+    verifier.smoke_container('local', 'arm64')
   end
 
   it 'rejects arbitrary CLI method dispatch' do

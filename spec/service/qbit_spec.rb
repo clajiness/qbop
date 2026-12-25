@@ -1,6 +1,7 @@
 require 'bundler/setup'
 Bundler.require(:default)
 
+require 'webmock/rspec'
 require_relative '../../service/qbit'
 
 RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
@@ -23,7 +24,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
       qbit_addr: 'https://qbittorrent.local',
       qbit_user: 'test_user',
       qbit_pass: 'test_pass',
-      qbit_ssl_verify: false
+      qbit_ssl_verify: true
     }
   end
 
@@ -36,20 +37,53 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
 
     expect(Faraday).to have_received(:new).with(
       url: 'https://qbittorrent.local',
-      ssl: { verify: false },
+      ssl: { verify: true, verify_hostname: true },
       request: described_class::REQUEST_TIMEOUT
     )
   end
 
+  context 'HTTP responses' do
+    before { allow(Faraday).to receive(:new).and_call_original }
+
+    it 'rejects a failed login even if it sets a cookie' do
+      stub_request(:post, 'https://qbittorrent.local/api/v2/auth/login')
+        .to_return(status: 403, headers: { 'Set-Cookie' => 'SID=private-cookie' }, body: 'private-denial')
+      expect { described_class.new(config).qbt_auth_login }.to raise_error(Service::IntegrationError) do |error|
+        expect(error.message).to include('login failed', 'HTTP 403')
+        expect(error.full_message).not_to include('private-', 'test_pass')
+      end
+    end
+
+    it 'discards malformed preference bodies and their parser causes' do
+      config[:qbit_api_key] = 'private-key'
+      stub_request(:get, 'https://qbittorrent.local/api/v2/app/preferences').to_return(body: '{"private-body')
+      expect { described_class.new(config).qbt_app_preferences }.to raise_error(Service::IntegrationError) do |error|
+        expect(error.message).to include('preferences', 'invalid JSON')
+        expect(error.full_message).not_to include('private-')
+        expect(error.cause).to be_nil
+      end
+    end
+  end
+
   describe '#qbt_auth_login' do
+    it 'reports a login failure without the response body or request credentials' do
+      response = Faraday::Response.new(status: 403, response_headers: {}, body: 'private-login-detail')
+      allow(conn).to receive(:post).and_yield(request).and_return(response)
+
+      expect { described_class.new(config).qbt_auth_login }.to raise_error(Service::IntegrationError) do |error|
+        expect(error.message).to include('login failed', 'HTTP 403', 'check credentials')
+        expect(error.full_message).not_to include('private-login-detail', 'test_user', 'test_pass')
+      end
+    end
+
     it 'returns the qBittorrent session cookie' do
-      response = { 'set-cookie' => 'SID=test_sid; HttpOnly' }
+      response = Faraday::Response.new(status: 200, response_headers: { 'set-cookie' => 'SID=test_sid; HttpOnly' })
 
       allow(conn).to receive(:post).and_yield(request).and_return(response)
 
       cookie = described_class.new(config).qbt_auth_login
 
-      expect(request.url_path).to eq('/api/v2/auth/login')
+      expect(request.url_path).to eq('api/v2/auth/login')
       expect(request.headers['Content-Type']).to eq('application/x-www-form-urlencoded')
       expect(request.body).to eq('username=test_user&password=test_pass')
       expect(cookie).to eq('SID=test_sid')
@@ -59,7 +93,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
   describe '#qbt_app_preferences' do # rubocop:disable Metrics/BlockLength
     it 'uses bearer authentication when an API key is configured' do
       config[:qbit_api_key] = 'qbt_test_key'
-      response = instance_double(Faraday::Response, body: '{"listen_port": 12345}')
+      response = instance_double(Faraday::Response, status: 200, body: '{"listen_port": 12345}')
 
       allow(conn).to receive(:get).and_yield(request).and_return(response)
 
@@ -67,13 +101,13 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
       expect(qbit).not_to receive(:qbt_auth_login)
 
       expect(qbit.qbt_app_preferences).to eq(12_345)
-      expect(request.url_path).to eq('/api/v2/app/preferences')
+      expect(request.url_path).to eq('api/v2/app/preferences')
       expect(request.headers['Authorization']).to eq('Bearer qbt_test_key')
       expect(request.headers).not_to have_key('Cookie')
     end
 
     it 'uses cookie authentication when no API key is configured' do
-      response = instance_double(Faraday::Response, body: '{"listen_port": 12345}')
+      response = instance_double(Faraday::Response, status: 200, body: '{"listen_port": 12345}')
 
       allow(conn).to receive(:get).and_yield(request).and_return(response)
 
@@ -87,7 +121,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
 
     it 'uses username and password authentication when the API key is blank' do
       config[:qbit_api_key] = '  '
-      response = instance_double(Faraday::Response, body: '{"listen_port": 12345}')
+      response = instance_double(Faraday::Response, status: 200, body: '{"listen_port": 12345}')
       allow(conn).to receive(:get).and_yield(request).and_return(response)
 
       qbit = described_class.new(config)
@@ -108,7 +142,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
 
       described_class.new(config).qbt_app_set_preferences(54_321)
 
-      expect(request.url_path).to eq('/api/v2/app/setPreferences')
+      expect(request.url_path).to eq('api/v2/app/setPreferences')
       expect(request.headers['Authorization']).to eq('Bearer qbt_test_key')
       expect(request.headers['Content-Type']).to eq('application/x-www-form-urlencoded')
       expect(request.body).to eq('json=%7B%22listen_port%22%3A54321%7D')

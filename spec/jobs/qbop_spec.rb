@@ -55,14 +55,13 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     config = helpers.env_variables.merge(opnsense_skip: 'true', qbit_skip: 'true')
     allow(helpers).to receive_messages(env_variables: config, logger_instance: logger)
     allow(Service::Helpers).to receive(:new).and_return(helpers)
-    status = instance_double(Process::Status, success?: true)
+    status = instance_double(Process::Status, success?: true, exitstatus: 0)
     %w[udp tcp].each do |protocol|
       allow(Open3).to receive(:capture3)
-        .with('timeout', [config[:loop_freq] - 5, 5].max.to_s,
+        .with('timeout', '5',
               'natpmpc', '-a', '1', '0', protocol, '60', '-g', config[:proton_gateway])
         .and_return(["Mapped public port 23456 protocol #{protocol.upcase}", '', status])
     end
-    allow(job).to receive(:sleep)
 
     job.send(:initialize_dependencies)
     job.send(:run_loop_iteration)
@@ -75,7 +74,6 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     expect(logger).to have_received(:info).with('Proton returned the new forwarded port 23456')
     expect(logger).to have_received(:info).with('OPNsense check skipped')
     expect(logger).to have_received(:info).with('qBit check skipped')
-    expect(job).to have_received(:sleep).with(config[:loop_freq])
   end
 
   it 'rejects invalid forwarded ports' do
@@ -140,7 +138,7 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     source.set_current_port(12_345)
     port_source = instance_double(Service::Proton, name: 'proton')
     allow(port_source).to receive(:current_port)
-      .and_raise(Service::Proton::MappingError, 'TCP NAT-PMP command failed')
+      .and_raise(Service::Proton::MappingError.safe('TCP NAT-PMP command failed'))
     job.instance_variable_set(:@config, { proton_gateway: '10.2.0.1' })
     job.instance_variable_set(:@port_source, port_source)
     job.instance_variable_set(:@port_data, source)
@@ -150,7 +148,7 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     expect(source.get_last_checked).to be_nil
     expect(PortTransition.count).to eq(0)
     expect(logger).to have_received(:error).with('Proton has returned an error:')
-    expect(logger).to have_received(:error).with(instance_of(Service::Proton::MappingError))
+    expect(logger).to have_received(:error).with('TCP NAT-PMP command failed')
   end
 
   it 'preserves missing-port logging and state when the source returns nil' do
@@ -174,7 +172,8 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     end
     job.instance_variable_set(:@helpers, Service::Helpers.new)
     job.instance_variable_set(:@port_source, instance_double(Service::Proton, name: 'proton', current_port: 23_456))
-    opnsense = double(set_alias_value: nil, apply_changes: double(status: 200))
+    apply_response = double(status: 200, body: '{"status":"ok"}')
+    opnsense = double(set_alias_value: nil, apply_changes: apply_response, get_alias_value: 23_456)
     job.instance_variable_set(:@opnsense, opnsense)
     job.instance_variable_set(:@qbit, double(qbt_app_set_preferences: double(status: 200)))
     subscriber = Framework::Events.subscribe
@@ -192,6 +191,67 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     job.send(:update_qbit_port, 23_456)
     expect(subscriber.take(timeout: 0)).to contain_exactly(:status_changed, :history_changed)
     expect(PortTransition.first.sync_status('qbit')).to eq('synced')
+  ensure
+    Framework::Events.unsubscribe(subscriber) if subscriber
+  end
+
+  it 'rolls back source history and stats together and retries with fresh cached state' do
+    source = Source.create(name: 'proton').tap(&:seed_tables)
+    source.set_current_port(12_345)
+    job.instance_variable_set(:@port_data, source)
+    job.instance_variable_set(:@helpers, Service::Helpers.new)
+    allow(job.instance_variable_get(:@port_source)).to receive(:current_port) do
+      expect(DB.in_transaction?).to be(false)
+      23_456
+    end
+    subscriber = Framework::Events.subscribe
+    allow(source).to receive(:set_updated_at).and_raise(Sequel::DatabaseError)
+
+    expect(job.send(:handle_port_forwarding)).to be_nil
+    expect(PortTransition.count).to eq(0)
+    expect(source.get_last_checked).to be_nil
+    expect(source.get_current_port).to eq(12_345)
+    expect(subscriber.take(timeout: 0)).to be_empty
+
+    allow(source).to receive(:set_updated_at).and_call_original
+    expect(job.send(:handle_port_forwarding)).to eq(23_456)
+    expect(PortTransition.first.values).to include(previous_port: 12_345, new_port: 23_456)
+    expect(source.get_current_port).to eq(23_456)
+    expect(subscriber.take(timeout: 0)).to contain_exactly(:status_changed, :history_changed)
+  ensure
+    Framework::Events.unsubscribe(subscriber) if subscriber
+  end
+
+  it 'rolls back qBittorrent completion and publishes only the reconciled commit' do # rubocop:disable Metrics/BlockLength
+    transition = record_transition
+    source = Source.create(name: 'qbit').tap(&:seed_tables)
+    source.set_current_port(12_345)
+    source.increment_attempt
+    source.change
+    qbit = instance_double(Service::Qbit, qbt_app_preferences: 23_456)
+    allow(qbit).to receive(:qbt_app_set_preferences) do
+      expect(DB.in_transaction?).to be(false)
+      double(status: 200)
+    end
+    job.instance_variable_set(:@qbit, qbit)
+    job.instance_variable_set(:@qbit_data, source)
+    job.instance_variable_set(:@helpers, Service::Helpers.new)
+    subscriber = Framework::Events.subscribe
+    allow(PortTransition).to receive(:mark_synced).and_raise(Sequel::DatabaseError)
+
+    expect { job.send(:update_qbit_port, 23_456) }.to raise_error(Sequel::DatabaseError)
+    expect(transition.refresh.sync_status('qbit')).to eq('pending')
+    expect(source.get_current_port).to eq(12_345)
+    expect(source.attempt).to eq(1)
+    expect(source).to be_change
+    expect(subscriber.take(timeout: 0)).to be_empty
+
+    allow(PortTransition).to receive(:mark_synced).and_call_original
+    job.send(:handle_qbit, 23_456)
+    expect(transition.refresh.sync_status('qbit')).to eq('synced')
+    expect(source.get_current_port).to eq(23_456)
+    expect(qbit).to have_received(:qbt_app_set_preferences).once
+    expect(subscriber.take(timeout: 0)).to contain_exactly(:status_changed, :history_changed)
   ensure
     Framework::Events.unsubscribe(subscriber) if subscriber
   end
@@ -295,7 +355,8 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     )
     opnsense = double(
       set_alias_value: nil,
-      apply_changes: double(status: 200)
+      apply_changes: double(status: 200, body: '{"status":"ok"}'),
+      get_alias_value: 23_456
     )
     job.instance_variable_set(:@opnsense, opnsense)
     job.instance_variable_set(:@opnsense_data, source)
@@ -315,10 +376,9 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     opnsense_source.seed_tables
     job.instance_variable_set(:@qbit, double(qbt_app_set_preferences: double(status: 500)))
     job.instance_variable_set(:@qbit_data, qbit_source)
-    job.instance_variable_set(
-      :@opnsense,
-      double(set_alias_value: nil, apply_changes: double(status: 200))
-    )
+    apply_response = double(status: 200, body: '{"status":"ok"}')
+    opnsense = double(set_alias_value: nil, apply_changes: apply_response, get_alias_value: 23_456)
+    job.instance_variable_set(:@opnsense, opnsense)
     job.instance_variable_set(:@opnsense_data, opnsense_source)
 
     job.send(:update_qbit_port, 23_456)
@@ -337,6 +397,7 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
       .and_raise(Service::Opnsense::AliasUpdateError, 'opnsense rejected the alias update: failed')
     expect(opnsense).not_to receive(:apply_changes)
     job.instance_variable_set(:@opnsense, opnsense)
+    job.instance_variable_set(:@opnsense_data, Source.create(name: 'opnsense').tap(&:seed_tables))
 
     expect { job.send(:update_opnsense_alias, 23_456, 'alias-uuid') }
       .to raise_error(Service::Opnsense::AliasUpdateError)
@@ -350,17 +411,19 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     opnsense_source = Source.create(name: 'opnsense')
     opnsense_source.seed_tables
     opnsense = double(set_alias_value: nil, apply_changes: double(status: 500))
+    expect(opnsense).not_to receive(:get_alias_value)
     job.instance_variable_set(:@opnsense, opnsense)
     job.instance_variable_set(:@opnsense_data, opnsense_source)
 
-    job.send(:update_opnsense_alias, 23_456, 'alias-uuid')
+    expect { job.send(:update_opnsense_alias, 23_456, 'alias-uuid') }
+      .to raise_error(Service::IntegrationError, 'OPNsense alias apply failed: HTTP 500')
 
     expect(transition.refresh.sync_status('opnsense')).to eq('error')
     expect(transition.opnsense_synced_at).to be_nil
     expect(transition.qbit_error_at).to be_nil
   end
 
-  it 'retries OPNsense apply after a saved alias is followed by an apply failure' do
+  it 'retries OPNsense apply after a saved alias is followed by an apply failure' do # rubocop:disable Metrics/BlockLength
     transition = record_transition
     opnsense_source = Source.create(name: 'opnsense').tap(&:seed_tables)
     opnsense_source.set_current_port(12_345)
@@ -371,19 +434,31 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     allow(opnsense).to receive(:apply_changes).and_return(
       double(status: 500),
       double(status: 500),
-      double(status: 200)
+      double(status: 200, body: '{"status":"ok"}')
     )
     job.instance_variable_set(:@helpers, instance_double(Service::Helpers, true?: false))
     job.instance_variable_set(:@config, { opnsense_skip: false, required_attempts: 1 })
     job.instance_variable_set(:@opnsense, opnsense)
     job.instance_variable_set(:@opnsense_data, opnsense_source)
 
+    now = 0
+    allow(Framework::Lifecycle).to receive(:clock) { now }
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'error', current_port: 12_345)
 
+    now = 4
+    job.send(:handle_opnsense, 23_456)
+    expect(opnsense).to have_received(:apply_changes).once
+
+    now = 5
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'error', current_port: 12_345)
 
+    now = 10
+    job.send(:handle_opnsense, 23_456)
+    expect(opnsense).to have_received(:apply_changes).twice
+
+    now = 11
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'synced', current_port: 23_456)
     expect(transition.opnsense_error_at).to be_nil
@@ -391,11 +466,12 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     expect(opnsense).to have_received(:apply_changes).exactly(3).times
   end
 
-  it 'updates OPNsense current port from a healthy matching alias read' do
+  it 'updates OPNsense current port after applying a matching alias with unknown applied state' do
     transition = record_transition
     opnsense_source = Source.create(name: 'opnsense').tap(&:seed_tables)
     opnsense_source.set_current_port(12_345)
-    opnsense = double(get_alias_uuid: 'alias-uuid', get_alias_value: 23_456)
+    response = double(status: 200, body: '{"status":"ok"}')
+    opnsense = double(get_alias_uuid: 'alias-uuid', get_alias_value: 23_456, apply_changes: response)
     job.instance_variable_set(:@helpers, instance_double(Service::Helpers, true?: false))
     job.instance_variable_set(:@config, { opnsense_skip: false, required_attempts: 1 })
     job.instance_variable_set(:@opnsense, opnsense)
@@ -403,6 +479,7 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
 
     job.send(:handle_opnsense, 23_456)
 
+    expect(opnsense).to have_received(:apply_changes).once
     expect_opnsense_state(transition, opnsense_source, status: 'synced', current_port: 23_456)
   end
 
@@ -438,6 +515,7 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     opnsense = double
     allow(opnsense).to receive(:set_alias_value).and_raise(Faraday::Error)
     job.instance_variable_set(:@opnsense, opnsense)
+    job.instance_variable_set(:@opnsense_data, Source.create(name: 'opnsense').tap(&:seed_tables))
 
     expect { job.send(:update_opnsense_alias, 23_456, 'alias-uuid') }.to raise_error(Faraday::Error)
     expect(transition.refresh.sync_status('qbit')).to eq('error')

@@ -84,7 +84,8 @@ RSpec.describe 'Settings writes' do # rubocop:disable Metrics/BlockLength
 
   %i[gluetun_addr opnsense_interface_addr qbit_addr].each do |key| # rubocop:disable Metrics/BlockLength
     it "accepts HTTP(S) origins, explicit ports, and root trailing slashes for #{key}" do
-      %w[http://service https://service http://service:1/ https://service:65535/].each do |address|
+      %w[http://service https://service http://service:1/ https://service:65535/
+         http://192.168.1.10:8000/control https://[fd00::1]:8443/proxy/control/].each do |address|
         settings.set(key, address)
         expect(Setting[name: key.to_s].value).to eq(address)
       end
@@ -97,7 +98,10 @@ RSpec.describe 'Settings writes' do # rubocop:disable Metrics/BlockLength
        'http://user-secret:pass-secret@service:8000', 'http://@service',
        'http://user-secret:pass secret@service',
        'http://service/path?token=query-secret', 'http://service/path#fragment-secret',
-       'http://service?', 'http://service#'].each do |address|
+       'http://service?', 'http://service#', 'http://1.2.3.999', 'http://%66irewall',
+       'http://service//api', 'http://service/../api', 'http://service/%2e%2e/api',
+       'http://service/proxy%2fapi', 'http://service/proxy%5capi', 'http://service/proxy%0aapi',
+       'http://service/%252e%252e/api', 'http://service/%5Bredacted%5D', "http://service/\xFF"].each do |address|
         expect { settings.set(key, address) }.to raise_error(error_class) { |error|
           expect(error.message).to include('HTTP(S)', 'without userinfo, query, or fragment')
           expect(error.full_message).not_to include(
@@ -112,29 +116,6 @@ RSpec.describe 'Settings writes' do # rubocop:disable Metrics/BlockLength
     it "does not create #{key} when URL validation fails" do
       expect { settings.set(key, 'http://user-secret:pass-secret@service') }.to raise_error(error_class)
       expect(Setting.count).to eq(0)
-    end
-  end
-
-  it 'continues accepting Gluetun reverse-proxy path prefixes' do
-    %w[http://gluetun:8000/control https://gluetun.example/proxy/control/].each do |address|
-      settings.set(:gluetun_addr, address)
-      expect(Setting[name: 'gluetun_addr'].value).to eq(address)
-    end
-  end
-
-  %i[opnsense_interface_addr qbit_addr].each do |key|
-    it "rejects non-root #{key} paths without creating or updating an override" do
-      %w[https://service/proxy https://service/qbit/ https://service/submitted-private-path].each do |address|
-        expect { settings.set(key, address) }.to raise_error(error_class) { |error|
-          expect(error.message).to include('origin/root URL')
-          expect(error.full_message).not_to include(address, 'submitted-private-path')
-          expect(error.cause).to be_nil
-        }
-        expect(Setting.count).to eq(0)
-      end
-      settings.set(key, 'https://service/')
-      expect { settings.set(key, 'https://service/proxy') }.to raise_error(error_class)
-      expect(Setting[name: key.to_s].value).to eq('https://service/')
     end
   end
 

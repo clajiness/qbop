@@ -3,6 +3,7 @@
 <hr>
 
 <div id="status" hx-get="/partials/status"
-    hx-trigger="sse:status_changed, sse:refresh" hx-swap="innerHTML">
+    hx-trigger="sse:status_changed, sse:refresh, every 15s"
+    hx-swap="innerHTML" hx-sync="this:queue last">
   <%= erb :_status, layout: false %>
 </div>

@@ -4,6 +4,7 @@ Bundler.require(:default)
 require 'base64'
 require 'cgi'
 require 'rack/mock'
+require 'rack/urlmap'
 require 'tmpdir'
 require 'uri'
 require_relative '../support/database_helper'
@@ -120,11 +121,41 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     URI(response['location']).path
   end
 
+  def expect_security_headers(response, referrer: 'no-referrer')
+    expect(response.headers).to include(
+      'content-security-policy' => Framework::SecurityHeaders::POLICY,
+      'x-content-type-options' => 'nosniff', 'x-frame-options' => 'DENY',
+      'referrer-policy' => referrer,
+      'permissions-policy' => 'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+    )
+    expect(response.headers.keys).not_to include('content-security-policy-report-only', 'x-xss-protection')
+  end
+
+  it 'rejects new browser and API mutations at the Rack boundary during shutdown' do
+    stub_const('Framework::Lifecycle::INSTANCE', Framework::Lifecycle.new)
+    stub_const('Framework::Events::INSTANCE', Framework::Events.new)
+    Dir.mktmpdir do |dir|
+      client = Rack::MockRequest.new(described_class.build(session_secret_path: File.join(dir, 'session_secret.txt')))
+      token = ApiKey.issue('operator', scope: 'wireguard').token
+      Framework::Lifecycle::INSTANCE.shutdown
+
+      expect(ApiKey).not_to receive(:authenticate)
+      expect(Service::ProtonWireguardRotation).not_to receive(:new)
+      response = client.post('/api/tools/wireguard-import', bearer_auth(token))
+      expect(response.status).to eq(503)
+      expect(response.headers['cache-control']).to eq('private, no-store')
+      expect(client.post('/settings/loop_freq').status).to eq(503)
+      expect(client.get('/auth/openid_connect/callback').status).to eq(503)
+      expect(client.get('/healthz', 'REMOTE_ADDR' => '127.0.0.1').status).to eq(503)
+    end
+  end
+
   around do |example|
     keys = %w[
-      WEB_AUTH_ENABLED BASIC_AUTH_ENABLED BASIC_AUTH_USER BASIC_AUTH_PASS
+      WEB_AUTH_ENABLED WEB_SESSION_IDLE_SECONDS WEB_SESSION_MAX_AGE_SECONDS
+      BASIC_AUTH_ENABLED BASIC_AUTH_USER BASIC_AUTH_PASS
       OIDC_ENABLED OIDC_AUTO_REDIRECT LOCAL_LOGIN_ENABLED OIDC_ISSUER
-      OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_PUBLIC_URL OPN_SKIP
+      OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_PUBLIC_URL OPN_SKIP CSP_MODE
     ]
     original_env = keys.to_h { |key| [key, ENV[key]] }
     keys.each { |key| ENV.delete(key) }
@@ -146,8 +177,159 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     response = request.get('/')
 
     expect(response.status).to eq(302)
+    expect_security_headers(response)
     expect(redirect_path(response)).to eq('/setup')
-    expect(request.get('/setup').status).to eq(200)
+    expect(response['cache-control']).to eq('private, no-store')
+    setup = request.get('/setup')
+    expect(setup.status).to eq(200)
+    expect_security_headers(setup, referrer: 'same-origin')
+    expect(setup['cache-control']).to eq('private, no-store')
+  end
+
+  it 'serves a credential-free loopback probe independently of authenticated readiness' do
+    client = Rack::MockRequest.new(app)
+
+    %w[127.0.0.1 ::1].each do |address|
+      response = client.get('/healthz', 'REMOTE_ADDR' => address)
+      expect(response.status).to eq(204)
+      expect(response.body).to be_empty
+      expect(response['cache-control']).to eq('private, no-store')
+      expect(response['set-cookie']).to be_nil
+    end
+    expect(client.post('/healthz', 'REMOTE_ADDR' => '127.0.0.1').status).to eq(404)
+    expect(client.get('/healthz', 'REMOTE_ADDR' => '192.0.2.1', 'HTTP_X_FORWARDED_FOR' => '127.0.0.1').status)
+      .to eq(404)
+    expect(client.get('/api/health', 'REMOTE_ADDR' => '127.0.0.1').status).to eq(401)
+  end
+
+  %w[enforce report-only].each do |mode|
+    it "keeps the OIDC issuer out of liveness responses in #{mode} CSP mode" do
+      issuer = 'https://private-idp.example.test'
+      ENV.update(
+        'OIDC_ENABLED' => 'true', 'OIDC_ISSUER' => "#{issuer}/oidc", 'OIDC_CLIENT_ID' => 'fixture',
+        'OIDC_CLIENT_SECRET' => 'fixture-secret', 'OIDC_PUBLIC_URL' => 'https://qbop.example.test', 'CSP_MODE' => mode
+      )
+      client = Rack::MockRequest.new(app)
+
+      [['127.0.0.1', 204], ['192.0.2.1', 404]].each do |address, status|
+        response = client.get('/healthz', 'REMOTE_ADDR' => address)
+        expect(response.status).to eq(status)
+        expect(response.body).to be_empty
+        expect(response.headers).to eq('cache-control' => 'private, no-store')
+      end
+
+      browser = client.get('/setup')
+      header = Framework::SecurityHeaders::CSP_HEADERS.fetch(mode)
+      expect(browser[header]).to eq("#{Framework::SecurityHeaders::POLICY} #{issuer}")
+      expect(browser['x-frame-options']).to eq('DENY')
+    end
+  end
+
+  it 'protects browser, authentication, API and error responses across the full stack' do
+    create_account
+    ENV['OPN_SKIP'] = 'true'
+    client = ApplicationSessionClient.new(app)
+    login_page = client.get('/login')
+    expect_security_headers(login_page, referrer: 'same-origin')
+    expect(login_page['cache-control']).to eq('private, no-store')
+    redirect = login(client)
+    expect_security_headers(redirect)
+    expect(redirect['cache-control']).to eq('private, no-store')
+    %w[/ /settings /account /api-keys /history /logs /about /tools].each do |path|
+      page = client.get(path)
+      expect(page.status).to eq(200)
+      expect_security_headers(page, referrer: 'same-origin')
+      expect(page.body).not_to match(/<style\b|<script\b(?! src=)|\s(?:style|on\w+)=/i)
+      expect(page['cache-control']).to eq('private, no-store')
+    end
+
+    token = ApiKey.issue('cache test').token
+    [[client.get('/api/about', bearer_auth(token)), 200], [client.get('/api/about'), 401],
+     [client.post('/api-keys', name: 'invalid csrf'), 403], [client.get('/missing'), 404]].each do |response, status|
+      expect(response.status).to eq(status)
+      expect_security_headers(response, referrer: [403, 404].include?(status) ? 'same-origin' : 'no-referrer')
+      expect(response['cache-control']).to eq('private, no-store')
+    end
+  end
+
+  it 'switches only CSP to reporting and rejects unknown modes at startup' do
+    ENV['CSP_MODE'] = 'report-only'
+    response = Rack::MockRequest.new(app).get('/setup')
+    expect(response['content-security-policy-report-only']).to eq(Framework::SecurityHeaders::POLICY)
+    expect(response['content-security-policy']).to be_nil
+    expect(response['x-frame-options']).to eq('DENY')
+    expect(response['cache-control']).to eq('private, no-store')
+
+    ENV['CSP_MODE'] = 'disabled'
+    expect { app }.to raise_error(ArgumentError, /CSP_MODE must be enforce or report-only/)
+  end
+
+  it 'restricts browser resources to local assets and embedded images without OIDC' do
+    ENV['OIDC_ISSUER'] = 'https://inactive.example.org'
+    response = Rack::MockRequest.new(app).get('/setup')
+    expect(response['content-security-policy'].split('; ')).to contain_exactly(
+      "default-src 'self'", "script-src 'self'", "script-src-attr 'none'", "style-src 'self'",
+      "style-src-attr 'none'", "img-src 'self' data:", "font-src 'self'", "connect-src 'self'",
+      "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
+      "manifest-src 'self'", "frame-src 'none'", "worker-src 'none'"
+    )
+  end
+
+  it 'compares the complete HTML media type case-insensitively for form origin checks' do
+    downstream = ->(env) { [200, { 'Content-Type' => env.fetch('type') }, []] }
+    policy = Framework::SecurityHeaders.new(downstream, auth_config: Framework::AuthenticationConfig.new)
+    html = policy.call('type' => 'Text/HTML ; charset=utf-8')
+    other = policy.call('type' => 'text/html-extra')
+    expect(html[1]['referrer-policy']).to eq('same-origin')
+    expect(other[1]['referrer-policy']).to eq('no-referrer')
+  end
+
+  it 'normalizes existing security headers without consuming a stream or changing unrelated headers' do
+    body = double('stream')
+    headers = { 'X-Frame-Options' => 'SAMEORIGIN', 'X-Content-Type-Options' => 'nosniff',
+                'Cache-Control' => 'no-cache', 'X-Accel-Buffering' => 'no' }.freeze
+    policy = Framework::SecurityHeaders.new(->(_env) { [200, headers, body] },
+                                            auth_config: Framework::AuthenticationConfig.new)
+    _, result, stream = policy.call({})
+    expect(result.to_h).to include(
+      'x-frame-options' => 'DENY', 'cache-control' => 'no-cache', 'x-accel-buffering' => 'no'
+    )
+    expect(result.keys.map(&:downcase).uniq.size).to eq(result.size)
+    expect(stream).to equal(body)
+  end
+
+  it 'serves local manifests with a JSON MIME type and the HTMX indicator styles without login' do
+    request = Rack::MockRequest.new(app)
+    %w[light dark].each do |theme|
+      manifest = request.get("/images/#{theme}/site.webmanifest")
+      expect_security_headers(manifest)
+      expect(manifest['content-type']).to start_with('application/manifest+json')
+      expect(JSON.parse(manifest.body).fetch('icons')).not_to be_empty
+    end
+    css = request.get('/css/navigation.css')
+    expect_security_headers(css)
+    expect(css.body).to include('.htmx-indicator {', '.htmx-request .htmx-indicator,', '.htmx-request.htmx-indicator {')
+    expect(css.body).to include('visibility: hidden', 'visibility: visible', 'transition: opacity 200ms ease-in')
+  end
+
+  it 'keeps compatible cache directives once without touching the streaming body' do
+    headers = { 'Cache-Control' => 'public, max-age=300, no-store, No-Cache, must-revalidate, no-transform' }.freeze
+    body = double('stream')
+    policy = Framework::CachePolicy.new(->(_env) { [200, headers, body] })
+    _, result, stream = policy.call({})
+
+    expect(result.to_h).to eq('cache-control' => 'private, no-store, no-cache, must-revalidate, no-transform')
+    expect(stream).to equal(body)
+  end
+
+  it 'leaves the cache headers of files served by Sinatra alone' do
+    request = Rack::MockRequest.new(app)
+    %w[/css/dark.css /images/dark/favicon-dark.ico
+       /images/dark/apple-touch-icon-dark.png].each do |path|
+      response = request.get(path)
+      expect(response.status).to eq(200)
+      expect(response['cache-control'].to_s).not_to include('no-store')
+    end
   end
 
   it 'creates and authenticates the administrator through the real application stack' do
@@ -201,24 +383,341 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     create_account
     client = ApplicationSessionClient.new(app)
     login(client)
-    allow(Framework::EventStream).to receive(:new).and_wrap_original do |original, subscriber|
+    allow(Framework::EventStream).to receive(:new).and_wrap_original do |original, subscriber, **options|
       subscriber.close
-      original.call(subscriber)
+      original.call(subscriber, **options)
     end
 
     response = client.get('/events')
     expect(response.status).to eq(200)
+    expect_security_headers(response)
     expect(response['content-type']).to start_with('text/event-stream')
-    expect(response['cache-control']).to eq('no-cache')
+    expect(response['cache-control']).to eq('private, no-store, no-cache')
     expect(response['x-accel-buffering']).to eq('no')
     expect(response['content-length']).to be_nil
+    expect(response['set-cookie']).to be_nil
     expect(response.body).to eq("retry: 3000\nevent: refresh\ndata: \n\n")
 
     %w[status history logs].each do |region|
       partial = client.get("/partials/#{region}", 'HTTP_HX_REQUEST' => 'true')
       expect(partial.status).to eq(200)
+      expect_security_headers(partial, referrer: 'same-origin')
+      expect(partial['cache-control']).to eq('private, no-store')
       expect(partial['hx-redirect']).to be_nil
+      expect(partial['set-cookie']).to be_nil
       expect(partial.body).not_to include('<!doctype')
+    end
+  end
+
+  it 'leaves activity and browser state alone for successful and denied passive requests' do
+    create_account
+    client = ApplicationSessionClient.new(app)
+    login(client)
+    sessions = DB[:account_active_session_keys]
+    sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')"))
+    previous = sessions.get(:last_use)
+    2.times do
+      partial = client.get('/partials/status', 'HTTP_HX_REQUEST' => 'true')
+      expect(partial.status).to eq(200)
+      expect(partial['set-cookie']).to be_nil
+    end
+    expect(client.get('/js/live-session.js')['set-cookie']).to be_nil
+    expect(sessions.get(:last_use)).to eq(previous)
+    expect(client.get('/account').status).to eq(200)
+    expect(sessions.get(:last_use)).to be > previous
+
+    sessions.delete
+    response = client.get('/partials/status', 'HTTP_HX_REQUEST' => 'true')
+    expect(response.headers).to include('hx-redirect' => '/login')
+    expect(response['set-cookie']).to be_nil
+    expect(redirect_path(client.get('/login'))).to eq('/login')
+    page = client.get('/login')
+    expect(client.get('/partials/status')['set-cookie']).to be_nil
+    expect(client.post('/login', login: 'admin@example.com', password: 'correct horse battery staple',
+                                 _csrf: csrf_token(page)).status).to eq(302)
+  end
+
+  def mounted_event_stream(browser_app, cookie, path)
+    mounted = Rack::URLMap.new('/qbop' => browser_app)
+    env = Rack::MockRequest.env_for(path, 'HTTP_COOKIE' => cookie, 'HTTP_ACCEPT' => 'text/event-stream')
+    mounted.call(env)
+  end
+
+  describe 'mounted SSE' do # rubocop:disable Metrics/BlockLength
+    let(:browser_app) { app }
+    let(:sessions) { DB[:account_active_session_keys] }
+    let(:events) { Framework::Events.new }
+    let(:subscription) { events.subscribe }
+    let(:cookie) { login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';', 2).first }
+
+    before do
+      create_account
+      cookie
+      sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')"))
+      expect(Framework::Events).to receive(:subscribe).once.and_return(subscription)
+      expect(Framework::Events).to receive(:unsubscribe).with(subscription) { events.unsubscribe(subscription) }
+    end
+
+    { 'revoked' => '/qbop/events', 'expired' => '/qbop/live/../events' }.each do |ended, path|
+      it "releases the original subscription when the session is #{ended}" do
+        previous = sessions.get(:last_use)
+        status, headers, body = mounted_event_stream(browser_app, cookie, path)
+        expect(status).to eq(200)
+        expect(headers['set-cookie']).to be_nil
+        expect(sessions.get(:last_use)).to eq(previous)
+
+        frames = []
+        body.each do |frame|
+          frames << frame
+          break if frames.length == 2
+
+          if ended == 'revoked'
+            sessions.delete
+          else
+            sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-1 day')"))
+          end
+          events.publish(:status_changed)
+        end
+        expect(frames).to eq(["retry: 3000\nevent: refresh\ndata: \n\n", Framework::EventStream::SESSION_ENDED])
+        expect(subscription.take(timeout: 0)).to be_nil
+      end
+    end
+  end
+
+  it 'ends an authenticated SSE request without subscribing if no validator is installed' do
+    create_account
+    client = ApplicationSessionClient.new(app)
+    login(client)
+    allow_any_instance_of(Framework::AuthenticationRoutes).to receive(:guard!)
+    expect(Framework::Events).not_to receive(:subscribe)
+
+    response = client.get('/events', 'HTTP_ACCEPT' => 'text/event-stream')
+    expect(response.status).to eq(200)
+    expect(response.body).to eq(Framework::EventStream::SESSION_ENDED)
+  end
+
+  it 'only renews idle time after a routed request passes CSRF checks' do
+    create_account
+    client = ApplicationSessionClient.new(app)
+    login(client)
+    page = client.get('/account')
+    sessions = DB[:account_active_session_keys]
+    sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')"))
+    previous = sessions.get(:last_use)
+
+    expect(client.post('/account/change-password').status).to eq(403)
+    expect(sessions.get(:last_use)).to eq(previous)
+    expect(client.post('/api-keys', name: 'missing CSRF').status).to eq(403)
+    expect(sessions.get(:last_use)).to eq(previous)
+    expect(client.get('/missing').status).to eq(404)
+    expect(sessions.get(:last_use)).to eq(previous)
+    expect(change_email(client, page).status).to eq(302)
+    expect(sessions.get(:last_use)).to be > previous
+  end
+
+  it 'renews idle time for a successful settings save and preserves the deadline on validation errors' do
+    create_account
+    client = ApplicationSessionClient.new(app)
+    login(client)
+    path = '/settings/log_lines'
+    page = client.get('/settings')
+    sessions = DB[:account_active_session_keys]
+    sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')"))
+    previous = sessions.get(:last_use)
+
+    rejected = client.post(path, value: 'invalid', _csrf: csrf_token_for(page, path))
+    expect(rejected.status).to eq(303)
+    expect(sessions.get(:last_use)).to eq(previous)
+    error_page = client.get(redirect_path(rejected))
+    expect(error_page.body).to include('LOG_LINES must be a complete integer')
+    expect(sessions.get(:last_use)).to eq(previous)
+
+    expect(client.post(path, value: '75', _csrf: csrf_token_for(error_page, path)).status).to eq(303)
+    expect(Service::Settings.new.value(:log_lines)).to eq('75')
+    expect(sessions.get(:last_use)).to be > previous
+  end
+
+  it 'renews idle time only when a tool submission produces a result' do
+    create_account
+    client = ApplicationSessionClient.new(app)
+    login(client)
+    helpers = Service::Helpers
+    expect_any_instance_of(helpers).not_to receive(:get_public_ip)
+    allow_any_instance_of(helpers).to receive(:generate_wg_public_key)
+      .with('invalid').and_return('error generating public key')
+    allow_any_instance_of(helpers).to receive(:generate_wg_public_key)
+      .with('valid').and_return("#{'A' * 43}=")
+    sessions = DB[:account_active_session_keys]
+    sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')"))
+    previous = sessions.get(:last_use)
+
+    expect(client.post('/public-ip', select: 'invalid').body).to include('unknown provider')
+    expect(sessions.get(:last_use)).to eq(previous)
+    expect(client.post('/pubkey', privatekey: 'invalid').body).to include('error generating public key')
+    expect(sessions.get(:last_use)).to eq(previous)
+    expect(client.post('/pubkey', privatekey: 'valid').status).to eq(200)
+    expect(sessions.get(:last_use)).to be > previous
+  end
+
+  it 'does not renew a session that expires or is revoked during a successful request' do
+    create_account
+    browser_app = app
+    sessions = DB[:account_active_session_keys]
+    expired = '2000-01-01 00:00:00'
+    transition = -> { sessions.update(last_use: expired) }
+    allow(Framework::Web).to receive(:call).and_wrap_original do |original, env|
+      original.call(env).tap { transition.call if env['PATH_INFO'] == '/account' }
+    end
+
+    client = ApplicationSessionClient.new(browser_app)
+    login(client)
+    expect(client.get('/account').status).to eq(200)
+    expect(sessions.where(last_use: expired).count).to eq(1)
+
+    transition = -> { sessions.delete }
+    client = ApplicationSessionClient.new(browser_app)
+    login(client)
+    expect(client.get('/account').status).to eq(200)
+    expect(sessions).to be_empty
+  end
+
+  it 'denies protected Rodauth and SSE requests once the active row is removed' do
+    create_account
+    client = ApplicationSessionClient.new(app)
+    login(client)
+    page = client.get('/account')
+    DB[:account_active_session_keys].delete
+    event_source = client.get('/events', 'HTTP_ACCEPT' => 'text/event-stream')
+    expect(event_source.body).to eq(Framework::EventStream::SESSION_ENDED)
+    expect(event_source['set-cookie']).to be_nil
+    expect(redirect_path(change_password(client, page))).to eq('/login')
+    expect(DB[:account_active_session_keys]).to be_empty
+  end
+
+  %i[last_use created_at].each do |expiration_column|
+    it "keeps #{expiration_column} expiry and revocation in force after restarting with both limits disabled" do
+      create_account
+      Dir.mktmpdir do |dir|
+        secret = File.join(dir, 'session_secret.txt')
+        browser_app = described_class.build(session_secret_path: secret)
+        sessions = DB[:account_active_session_keys]
+        expired = login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';').first
+        expired_id = sessions.get(:session_id)
+        revoked = login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';').first
+        sessions.exclude(session_id: expired_id).delete
+        live = login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';').first
+        sessions.where(session_id: expired_id).update(expiration_column => '2000-01-01 00:00:00')
+
+        settings = Service::Settings.new
+        Service::Settings::SESSION_LIMIT_KEYS.each { |key| settings.set(key, 0) }
+        before_restart = Rack::MockRequest.new(browser_app).get('/account', 'HTTP_COOKIE' => expired)
+        expect(redirect_path(before_restart)).to eq('/login')
+        expect(sessions.count).to eq(2)
+
+        restarted = Rack::MockRequest.new(described_class.build(session_secret_path: secret))
+        [expired, revoked].each do |cookie|
+          expect(redirect_path(restarted.get('/account', 'HTTP_COOKIE' => cookie))).to eq('/login')
+        end
+        expect(sessions.update(expiration_column => '2000-01-01 00:00:00')).to eq(1)
+        expect(restarted.get('/account', 'HTTP_COOKIE' => live).status).to eq(200)
+      end
+    end
+  end
+
+  it 'requires sign-in when existing active rows have no previous session policy' do
+    create_account
+    Dir.mktmpdir do |dir|
+      secret = File.join(dir, 'session_secret.txt')
+      browser_app = described_class.build(session_secret_path: secret)
+      cookie = login(ApplicationSessionClient.new(browser_app))['set-cookie'].split(';').first
+      Setting.where(name: Framework::ActiveSessions::POLICY_SETTING).delete
+
+      restarted = Rack::MockRequest.new(described_class.build(session_secret_path: secret))
+      expect(redirect_path(restarted.get('/account', 'HTTP_COOKIE' => cookie))).to eq('/login')
+      expect(DB[:account_active_session_keys]).to be_empty
+    end
+  end
+
+  it 'denies a pre-upgrade browser cookie without a native active session' do
+    create_account
+    Dir.mktmpdir do |dir|
+      secret_path = File.join(dir, 'secret')
+      secret = Framework::SessionSecret.load_or_create(secret_path)
+      legacy = Framework::SessionMiddleware.new(
+        lambda do |env|
+          env.fetch('rack.session').update('account_id' => DB[:accounts].get(:id), 'authenticated_by' => ['password'])
+          [200, {}, []]
+        end,
+        secret: secret
+      )
+      response = Rack::MockRequest.new(legacy).get('/')
+      browser_app = described_class.build(session_secret_path: secret_path)
+      request = Rack::MockRequest.new(browser_app)
+      account = request.get('/account', 'HTTP_COOKIE' => response['set-cookie'].split(';').first)
+      expect(redirect_path(account)).to eq('/login')
+      expect(DB[:account_active_session_keys]).to be_empty
+    end
+  end
+
+  def delayed_partial(browser_app, ready, release)
+    wrapped = lambda do |env|
+      response = browser_app.call(env)
+      if env['PATH_INFO'] == '/partials/status'
+        ready << true
+        raise 'test response was never released' unless release.pop(timeout: 3)
+      end
+      response
+    end
+    ApplicationSessionClient.new(wrapped)
+  end
+
+  [true, false].each do |authenticated|
+    it "keeps a delayed #{authenticated ? 'authenticated' : 'anonymous'} passive response from replacing the session" do
+      create_account
+      ready = Queue.new
+      release = Queue.new
+      client = delayed_partial(app, ready, release)
+      login(client) if authenticated
+      partial = Thread.new { client.get('/partials/status', 'HTTP_HX_REQUEST' => 'true') }
+      expect(ready.pop(timeout: 3)).to be(true)
+      if authenticated
+        client.post('/logout', _csrf: csrf_token(client.get('/logout')))
+      else
+        login(client)
+      end
+      release << true
+      expect(partial.value['set-cookie']).to be_nil
+      expect(client.get('/account').status).to eq(authenticated ? 302 : 200)
+    ensure
+      release << true
+      partial&.join(4)
+    end
+  end
+
+  { 'enabled' => nil, 'disabled' => '0' }.each do |expiration, limit|
+    it "revokes signed-out and password-change sessions with expiration #{expiration}" do
+      ENV.update('WEB_SESSION_IDLE_SECONDS' => limit, 'WEB_SESSION_MAX_AGE_SECONDS' => limit)
+      create_account
+      browser_app = app
+      current, other = Array.new(2) { ApplicationSessionClient.new(browser_app) }
+      [current, other].each { |client| login(client) }
+      sessions = DB[:account_active_session_keys]
+      expect(sessions.count).to eq(2)
+      if limit
+        old = Sequel.lit("datetime(CURRENT_TIMESTAMP, '-1 day')")
+        sessions.update(created_at: old, last_use: old)
+        expect(current.get('/partials/status').status).to eq(200)
+        expect(other.get('/account').status).to eq(200)
+      end
+      other.post('/logout', _csrf: csrf_token(other.get('/logout')))
+      expect(DB[:account_active_session_keys].count).to eq(1)
+      expect(current.get('/account').status).to eq(200)
+
+      login(other)
+      expect(change_password(current, current.get('/account')).status).to eq(302)
+      expect(DB[:account_active_session_keys].count).to eq(1)
+      expect(current.get('/account').status).to eq(200)
+      expect(redirect_path(other.get('/account'))).to eq('/login')
     end
   end
 
@@ -232,8 +731,9 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
         response = client.get(path, headers.merge('HTTP_HX_REQUEST' => 'true'))
 
         expect(response.status).to eq(204)
+        expect_security_headers(response)
         expect(response['hx-redirect']).to eq('/login')
-        expect(response['cache-control']).to eq('no-store')
+        expect(response['cache-control']).to eq('private, no-store')
         expect(response['location']).to be_nil
         expect(response.body).to be_empty
       end
@@ -257,14 +757,29 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(client.get('/events')['location']).to eq('/login')
   end
 
-  it 'serves vendored scripts before login without making live routes public' do
+  it 'serves every script and stylesheet before login without making live routes public' do
     request = Rack::MockRequest.new(app)
-    %w[htmx-2.0.10.min.js htmx-ext-sse-2.2.4.js].each do |file|
-      response = request.get("/js/vendor/#{file}")
+    Dir['public/{js,css}/**/*.{css,js}'].each do |file|
+      response = request.get(file.delete_prefix('public'))
       expect(response.status).to eq(200)
-      expect(response['content-type']).to include('javascript')
+      expect(response['content-type']).to include(file.end_with?('.js') ? 'javascript' : 'text/css')
+      expect(response['cache-control'].to_s).not_to include('no-store')
+      expect(response.body.b).to eq(File.binread(file))
     end
     expect(redirect_path(request.get('/events'))).to eq('/setup')
+  end
+
+  it 'loads the pinned scripts with restricted HTMX settings and applies theme overrides after terminal.css' do
+    assets = JSON.parse(File.read('.github/frontend-assets.json'))
+    paths = assets.transform_values { |asset| asset.fetch('path').delete_prefix('public') }
+    page = Rack::MockRequest.new(app).get('/setup').body
+    expect(page.scan(/<script src="([^"]+)" defer>/).flatten).to eq(paths.values_at('htmx.org', 'htmx-ext-sse'))
+    config = JSON.parse(page[/name="htmx-config" content='([^']+)'/, 1])
+    expect(config).to include('allowEval' => false, 'allowScriptTags' => false, 'selfRequestsOnly' => true)
+    expect(config).to include('historyCacheSize' => 0, 'includeIndicatorStyles' => false)
+    expect(page).not_to match(/<style\b|<script\b(?! src=)|\s(?:style|on\w+)=/i)
+    expect(page.scan(/rel="stylesheet" href="([^"]+)"/).flatten)
+      .to eq([paths.fetch('terminal.css'), '/css/dark.css', '/css/navigation.css'])
   end
 
   it 'provides a minimal account page only to authenticated users' do
@@ -356,6 +871,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
   end
 
   it 'protects the OPNsense WireGuard import with browser CSRF validation' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     create_account
     client = ApplicationSessionClient.new(app)
     login(client)
@@ -375,16 +891,24 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     client = ApplicationSessionClient.new(app)
     login(client)
     account_page = client.get('/account')
+    sessions = DB[:account_active_session_keys]
+    earlier = Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')")
+    sessions.update(last_use: earlier)
+    previous = sessions.get(:last_use)
 
     email_response = change_email(client, account_page)
     expect(email_response.status).to eq(302)
     expect(redirect_path(email_response)).to eq('/account')
+    expect(sessions.get(:last_use)).to be > previous
 
     account_page = client.get('/account')
+    sessions.update(last_use: earlier)
+    previous = sessions.get(:last_use)
     password_response = change_password(client, account_page)
 
     expect(password_response.status).to eq(302)
     expect(redirect_path(password_response)).to eq('/account')
+    expect(sessions.get(:last_use)).to be > previous
     expect(client.get('/account').body).to include('current email: new-admin@example.com')
 
     account_page = client.get('/account')
@@ -451,6 +975,9 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     client = ApplicationSessionClient.new(app)
     login(client)
     account_page = client.get('/account')
+    sessions = DB[:account_active_session_keys]
+    sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')"))
+    previous = sessions.get(:last_use)
     failed_change = client.post(
       '/account/change-password',
       password: 'incorrect password',
@@ -461,9 +988,11 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
     expect(failed_change.status).to eq(302)
     expect(redirect_path(failed_change)).to eq('/account')
+    expect(sessions.get(:last_use)).to eq(previous)
     error_page = client.get('/account')
     expect(error_page.body).to include('invalid password', '<legend>change password</legend>')
     expect(error_page.body).not_to include('password changed successfully', 'back to account')
+    expect(sessions.get(:last_use)).to eq(previous)
     expect(client.get('/account').body).not_to include('invalid password')
   end
 
@@ -604,11 +1133,12 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
   it 'always requires an API key independently of browser authentication' do
     issued_key = ApiKey.issue('application spec')
     request = Rack::MockRequest.new(app)
+    SpecDatabase.observe_opnsense_status!
 
     expect(request.get('/api/stats').status).to eq(401)
     expect(request.get('/api/stats', bearer_auth(issued_key.token)).status).to eq(200)
     expect(request.get('/api/health').status).to eq(401)
-    expect(request.get('/api/health', bearer_auth(issued_key.token)).status).to eq(200)
+    expect(request.get('/api/health', bearer_auth(issued_key.token)).status).to eq(503)
 
     ENV['WEB_AUTH_ENABLED'] = 'false'
     request = Rack::MockRequest.new(app)
@@ -677,7 +1207,7 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     end
   end
 
-  it 'renders API documentation without embedded key-management controls or endpoint links' do
+  it 'renders API documentation without embedded key-management controls or endpoint links' do # rubocop:disable Metrics/BlockLength
     create_account
     client = ApplicationSessionClient.new(app)
     login(client)
@@ -686,24 +1216,26 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
 
     expect(docs_page.body).to include(
       'api reference', '/api/health', 'Authorization: Bearer &lt;api-key&gt;', 'href="/api-keys"',
-      'POST</strong> <code>/api/tools/pubkey</code>', 'GET</strong> <code>/api/tools/pubkey</code>',
-      'deprecated', 'protonvpn', 'opnsense', 'qbittorrent', 'wireguard', 'ruby'
+      'POST</strong> <code>/api/tools/pubkey</code>', 'protonvpn', 'opnsense', 'qbittorrent', 'wireguard', 'ruby',
+      'opnsense timestamps in history record completed configuration work',
+      'acknowledged reconfigure and matching saved alias readback', 'the running firewall port is unknown',
+      'is the historical maximum in seconds. qbop retains this record across opnsense destination and alias changes.'
     )
     expect(docs_page.body).not_to include(
       'action="/api-keys"', 'action="/api-docs/keys"',
       issued_key.api_key.token_prefix, '<legend>create api key</legend>', '>revoke</button>',
-      'ProtonVPN', 'OPNsense', 'qBittorrent', 'WireGuard', 'Ruby'
+      'GET</strong> <code>/api/tools/pubkey</code>', 'ProtonVPN', 'OPNsense', 'qBittorrent', 'WireGuard', 'Ruby'
     )
     expect(docs_page.body).not_to match(%r{href="/api(?:/|")})
     documented_endpoints = {
       'GET' => %w[/api/stats /api/health /api/notifications /api/about /api/logs /api/history
-                  /api/tools/pubkey /api/tools/public-ip /api/tools/wireguard-targets],
+                  /api/tools/public-ip /api/tools/wireguard-targets],
       'POST' => %w[/api/tools/pubkey /api/tools/wireguard-import]
     }
     documented_endpoints.each do |method, paths|
       paths.each { |path| expect(docs_page.body).to include("<strong>#{method}</strong> <code>#{path}</code>") }
     end
-    expect(docs_page.body.scan(%r{</fieldset>\s*<br>}).length).to eq(9)
+    expect(docs_page.body.scan(%r{</fieldset>\s*<br>}).length).to eq(8)
   end
 
   it 'renders API key management without adding it to the primary navigation' do
@@ -716,13 +1248,31 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(keys_page.status).to eq(200)
     expect(keys_page['cache-control']).to include('no-store')
     expect(keys_page.body).to include(
-      '<h4><em>api keys</em></h4>', 'action="/api-keys"', issued_key.api_key.token_prefix
+      '<h4><em>api keys</em></h4>', 'action="/api-keys"', issued_key.api_key.token_prefix,
+      '<option value="read" selected>', '<option value="wireguard">', '<option value="both">', '<td>read</td>'
     )
     expect(keys_page.body.scan('href="/api-keys"').length).to eq(0)
     expect(keys_page.body.scan('href="/api-docs">api docs</a>').length).to eq(2)
   end
 
-  it 'creates an API key with CSRF and displays its secret exactly once' do
+  it 'leaves idle time unchanged after API key creation is rejected' do
+    create_account
+    client = ApplicationSessionClient.new(app)
+    login(client)
+    creation_path = '/api-keys'
+    page = client.get(creation_path)
+    sessions = DB[:account_active_session_keys]
+    sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')"))
+    previous = sessions.get(:last_use)
+    rejected = client.post(creation_path, name: ' ', _csrf: csrf_token_for(page, creation_path))
+    expect(rejected.status).to eq(303)
+    expect(sessions.get(:last_use)).to eq(previous)
+    error_page = client.get(redirect_path(rejected))
+    expect(error_page.body).to include('name is required')
+    expect(sessions.get(:last_use)).to eq(previous)
+  end
+
+  it 'creates an API key with CSRF and displays its secret exactly once' do # rubocop:disable Metrics/BlockLength
     create_account
     client = ApplicationSessionClient.new(app)
     login(client)
@@ -732,25 +1282,28 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(ApiKey.count).to eq(0)
 
     creation_path = '/api-keys'
-    creation = client.post(creation_path, name: 'home assistant', _csrf: csrf_token_for(page, creation_path))
+    fields = { name: 'home assistant', scope: 'wireguard', _csrf: csrf_token_for(page, creation_path) }
+    creation = client.post(creation_path, **fields)
     expect(creation.status).to eq(303)
     expect(redirect_path(creation)).to eq('/api-keys')
+    expect(creation['cache-control']).to eq('private, no-store')
 
     secret_page = client.get(redirect_path(creation))
     token = secret_page.body[/qbop_[0-9a-f]{64}/]
     api_key = ApiKey.first
 
     expect(secret_page.status).to eq(200)
-    expect(secret_page['cache-control']).to include('no-store')
+    expect(secret_page['cache-control']).to eq('private, no-store')
     expect(secret_page.body).to include('copy this api key now. it will not be shown again.')
     expect(token).not_to be_nil
     expect(api_key.name).to eq('home assistant')
+    expect(api_key.scope).to eq('wireguard')
     expect(api_key.token_digest).to eq(Digest::SHA256.hexdigest(token))
     expect(api_key.values.values).not_to include(token)
     expect(creation['set-cookie']).not_to include(token)
 
     later_page = client.get('/api-keys')
-    expect(later_page.body).to include("#{api_key.token_prefix}...")
+    expect(later_page.body).to include("#{api_key.token_prefix}...", '<td>wireguard</td>')
     expect(later_page.body).not_to include(token)
   end
 

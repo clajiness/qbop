@@ -1,4 +1,4 @@
-require_relative 'gluetun_url'
+require_relative 'integration_url'
 
 module Service
   # Strict validation applies only to explicit settings writes, never legacy configuration reads.
@@ -72,24 +72,13 @@ module Service
     private_class_method :secret
 
     def self.url(definition, value)
-      scope = definition[:root_url] ? 'origin/root URL' : 'URL'
-      requirement = "must be an HTTP(S) #{scope} with a host and a valid port, without userinfo, query, or fragment."
-      input = value.is_a?(String) ? value.strip : ''
-      uri = GluetunUrl.parse(input)
-      invalid!(definition, requirement) if invalid_url_authority?(uri, input)
-      invalid!(definition, requirement) if definition[:root_url] && !['', '/'].include?(uri.path)
-
+      input = value.is_a?(String) && value.ascii_only? ? value.strip : ''
+      IntegrationUrl.parse(input)
       input
-    rescue URI::InvalidURIError, GluetunUrl::InvalidBaseUrl
-      invalid!(definition, requirement)
+    rescue IntegrationUrl::InvalidBaseUrl, EncodingError
+      invalid!(definition,
+               'must be an HTTP(S) base URL with a valid host, port and path, without userinfo, query, or fragment.')
     end
     private_class_method :url
-
-    def self.invalid_url_authority?(uri, input)
-      # URI drops an empty userinfo/port delimiter, so also check the submitted authority.
-      authority = input[%r{\Ahttps?://([^/?#]*)}i, 1]
-      uri.userinfo || authority&.include?('@') || authority&.end_with?(':')
-    end
-    private_class_method :invalid_url_authority?
   end
 end

@@ -18,6 +18,8 @@ HELPERS_SPEC_ENV_KEYS = %w[
   GLUETUN_USER
   GLUETUN_PASS
   GLUETUN_SSL_VERIFY
+  WEB_SESSION_IDLE_SECONDS
+  WEB_SESSION_MAX_AGE_SECONDS
   PROTON_GATEWAY
   OPN_SKIP
   OPN_INTERFACE_ADDR
@@ -58,8 +60,8 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
 
       expect(described_class.new.env_variables).to include(
         ui_mode: '', log_lines: '', log_reverse: '', log_to_stdout: '', gluetun_addr: 'http://gluetun:8000',
-        gluetun_ssl_verify: false, opnsense_skip: '', opnsense_interface_addr: '', opnsense_alias_name: nil,
-        opnsense_ssl_verify: false, qbit_skip: '', qbit_addr: '', qbit_ssl_verify: false
+        gluetun_ssl_verify: true, opnsense_skip: '', opnsense_interface_addr: '', opnsense_alias_name: nil,
+        opnsense_ssl_verify: true, qbit_skip: '', qbit_addr: '', qbit_ssl_verify: true
       )
       expect(Setting.count).to eq(0)
     end
@@ -69,11 +71,12 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
         ui_mode: 'dark', script_version: 'development', commit_sha: 'unknown', loop_freq: 45,
         required_attempts: 3, port_source: 'proton', proton_gateway: '10.2.0.1',
         gluetun_addr: 'http://gluetun:8000', gluetun_api_key: nil, gluetun_user: nil, gluetun_pass: nil,
-        gluetun_ssl_verify: false, opnsense_skip: 'false', opnsense_interface_addr: nil,
+        gluetun_ssl_verify: true, opnsense_skip: 'false', opnsense_interface_addr: nil,
         opnsense_api_key: nil, opnsense_api_secret: nil, opnsense_alias_name: nil,
-        opnsense_ssl_verify: false, qbit_skip: 'false', qbit_addr: nil, qbit_api_key: nil,
-        qbit_user: nil, qbit_pass: nil, qbit_ssl_verify: false, log_lines: 50, log_reverse: 'false',
-        log_to_stdout: 'false', web_auth_enabled: 'true'
+        opnsense_ssl_verify: true, qbit_skip: 'false', qbit_addr: nil, qbit_api_key: nil,
+        qbit_user: nil, qbit_pass: nil, qbit_ssl_verify: true, log_lines: 50, log_reverse: 'false',
+        log_to_stdout: 'false', web_auth_enabled: 'true',
+        web_session_idle_seconds: 1800, web_session_max_age_seconds: 43_200
       )
       expect(Setting.count).to eq(0)
     end
@@ -113,7 +116,7 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
     it 'defaults to Proton and loads Gluetun defaults without requiring new settings' do
       expect(described_class.new.env_variables).to include(
         port_source: 'proton', gluetun_addr: 'http://gluetun:8000', gluetun_api_key: nil,
-        gluetun_user: nil, gluetun_pass: nil, gluetun_ssl_verify: false
+        gluetun_user: nil, gluetun_pass: nil, gluetun_ssl_verify: true
       )
     end
 
@@ -238,8 +241,8 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
       end
     end
     context 'when opnsense_ssl_verify is not set' do
-      it 'returns false' do
-        expect(Service::Helpers.new.env_variables[:opnsense_ssl_verify]).to eq(false)
+      it 'returns true' do
+        expect(Service::Helpers.new.env_variables[:opnsense_ssl_verify]).to eq(true)
       end
     end
     context 'when qbit_skip is not set' do
@@ -273,8 +276,8 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
       end
     end
     context 'when qbit_ssl_verify is not set' do
-      it 'returns false' do
-        expect(Service::Helpers.new.env_variables[:qbit_ssl_verify]).to eq(false)
+      it 'returns true' do
+        expect(Service::Helpers.new.env_variables[:qbit_ssl_verify]).to eq(true)
       end
     end
     context 'when log_lines is not set' do
@@ -313,6 +316,28 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
        http://gluetun:1/control/ https://gluetun:65535/control/].each do |url|
       it "preserves valid addresses: #{url}" do
         expect(described_class.new.redact_url_credentials(url)).to eq(url)
+      end
+    end
+
+    it 'preserves blank addresses and never echoes opaque paths or malformed inputs' do
+      helpers = described_class.new
+      [nil, '', '  '].each { |blank| expect(helpers.redact_url_credentials(blank)).to eq(blank) }
+      expect(helpers.redact_url_credentials('http://192.0.2.1:8080/proxy/control/'))
+        .to eq('http://192.0.2.1:8080/proxy/control/')
+      expect(helpers.redact_url_credentials('http://host/api/token%3Dprivate-secret'))
+        .to eq('http://host/[redacted]')
+      expect(helpers.redact_url_credentials("https://private-\xFF")).to eq('[invalid URL]')
+    end
+
+    it 'accepts internal DNS names and IP literals but rejects ambiguous host and port syntax' do
+      helpers = described_class.new
+      %w[http://vpn_service:8080/ https://gateway-1.lan.:8443 http://127.0.0.1:81
+         https://[2001:db8::2]:8443/proxy/].each do |address|
+        expect(helpers.redact_url_credentials(address)).to eq(address)
+      end
+      %w[http://host;token=synthetic/ https://user%3Aprivate%40gateway.test/ http://host%2Fsecret https://host:
+         http://@host http://[v1.tests]/ http://a..b http://999.1.1.1 http://host%23secret].each do |address|
+        expect(helpers.redact_url_credentials(address)).to eq('[invalid URL]')
       end
     end
 
@@ -629,12 +654,21 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
   end
 
   describe '#generate_wg_public_key' do
+    it 'rejects echoed keys and unsuccessful command output' do
+      key = Base64.strict_encode64('s' * 32)
+      allow(Open3).to receive(:capture3).and_return(
+        [key, '', instance_double(Process::Status, success?: true)],
+        [Base64.strict_encode64('p' * 32), 'private-stderr', instance_double(Process::Status, success?: false)]
+      )
+      2.times { expect(described_class.new.generate_wg_public_key(key)).to eq('error generating public key') }
+    end
+
     it 'returns error for invalid private key' do
       allow(Open3).to receive(:capture3)
         .with('wg', 'pubkey', stdin_data: "invalid_key\n")
         .and_return(['', "wg: Key is not the correct length or format\n"])
 
-      expect(Service::Helpers.new.generate_wg_public_key('invalid_key')).to eq('wg: Key is not the correct length or format') # rubocop:disable Layout/LineLength
+      expect(Service::Helpers.new.generate_wg_public_key('invalid_key')).to eq('error generating public key')
     end
   end
 
@@ -646,7 +680,7 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
     it 'uses array command arguments for known providers' do
       allow(Open3).to receive(:capture3)
         .with('timeout', '5', 'dig', 'myip.opendns.com', '@dns.opendns.com', '+short')
-        .and_return(["192.0.2.1\n", ''])
+        .and_return(["192.0.2.1\n", '', instance_double(Process::Status, success?: true)])
 
       expect(Service::Helpers.new.get_public_ip('opendns')).to eq("192.0.2.1\n")
     end
@@ -666,7 +700,11 @@ RSpec.describe Service::Helpers do # rubocop:disable Metrics/BlockLength
         Setting.create(name: 'qbit_pass', value: 'enc:v1:unreadable-credential')
         file_logger = instance_double(Service::EventLogger)
         stdout_logger = instance_double(Logger)
-        allow(Service::EventLogger).to receive(:new).and_return(file_logger)
+        if stdout
+          expect(Service::EventLogger).not_to receive(:new)
+        else
+          expect(Service::EventLogger).to receive(:new).with('log/qbop.log', 10, 5_120_000).and_return(file_logger)
+        end
         allow(Logger).to receive(:new).with($stdout).and_return(stdout_logger)
         expect(Service::SettingsEncryption).not_to receive(:new)
 

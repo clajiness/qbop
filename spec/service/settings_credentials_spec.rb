@@ -141,6 +141,8 @@ RSpec.describe 'Integration authentication with encrypted settings' do # rubocop
   end
 
   describe 'OPNsense' do # rubocop:disable Metrics/BlockLength
+    let(:alias_uuid) { 'abcdef12-3456-4789-abcd-0123456789ab' }
+
     before do
       settings.set(:opnsense_interface_addr, 'https://firewall')
       settings.set(:opnsense_alias_name, 'vpn_alias')
@@ -150,18 +152,20 @@ RSpec.describe 'Integration authentication with encrypted settings' do # rubocop
 
     it 'uses encrypted DB API key/secret in the existing Basic-auth client' do
       request = stub_request(:get, 'https://firewall/api/firewall/alias/get_alias_uuid/vpn_alias')
-                .with(basic_auth: %w[db-opn-key-private db-opn-secret-private]).to_return(body: '{"uuid":"alias-id"}')
+                .with(basic_auth: %w[db-opn-key-private db-opn-secret-private])
+                .to_return(body: { uuid: alias_uuid }.to_json)
 
-      expect(Service::Opnsense.new(config).get_alias_uuid).to eq('alias-id')
+      expect(Service::Opnsense.new(config).get_alias_uuid).to eq(alias_uuid)
       expect(request).to have_been_requested.once
     end
 
     it 'keeps ENV API key/secret authoritative over encrypted DB credentials' do
       ENV.update('OPN_API_KEY' => 'env-opn-key-private', 'OPN_API_SECRET' => 'env-opn-secret-private')
       request = stub_request(:get, 'https://firewall/api/firewall/alias/get_alias_uuid/vpn_alias')
-                .with(basic_auth: %w[env-opn-key-private env-opn-secret-private]).to_return(body: '{"uuid":"alias-id"}')
+                .with(basic_auth: %w[env-opn-key-private env-opn-secret-private])
+                .to_return(body: { uuid: alias_uuid }.to_json)
 
-      expect(Service::Opnsense.new(config).get_alias_uuid).to eq('alias-id')
+      expect(Service::Opnsense.new(config).get_alias_uuid).to eq(alias_uuid)
       expect(request).to have_been_requested.once
     end
 

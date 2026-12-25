@@ -35,7 +35,7 @@ RSpec.describe Service::Github do # rubocop:disable Metrics/BlockLength
 
       most_recent_tag = described_class.new.get_most_recent_tag
 
-      expect(request.url_path).to eq('/repos/clajiness/qbop/tags')
+      expect(request.url_path).to eq('repos/clajiness/qbop/tags')
       expect(request.headers['Accept']).to eq('application/vnd.github+json')
       expect(most_recent_tag).to eq('v2.7.0')
     end

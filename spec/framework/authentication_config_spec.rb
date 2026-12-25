@@ -75,6 +75,34 @@ RSpec.describe Framework::AuthenticationConfig do # rubocop:disable Metrics/Bloc
     expect(value.force_secure_cookie?).to be(false)
   end
 
+  it 'preserves the issuer identity separately from its HTTPS browser origin' do
+    options = { OIDC_ENABLED: 'true', OIDC_CLIENT_ID: 'qbop', OIDC_CLIENT_SECRET: 'secret',
+                OIDC_PUBLIC_URL: 'https://app.example.com' }
+    { 'login.example.com:443' => 'login.example.com', 'id.example.com:8443' => 'id.example.com:8443',
+      '192.0.2.8' => '192.0.2.8', '[2001:db8::1]:8443' => '[2001:db8::1]:8443' }.each do |host, origin|
+      issuer = "https://#{host}/tenant/one"
+      value = config(options.merge(OIDC_ISSUER: issuer))
+      expect(value.oidc_issuer).to eq(issuer)
+      expect(value.oidc_issuer_origin).to eq("https://#{origin}")
+      expect(value.oidc_ip_issuer?).to eq(host.start_with?('192.', '['))
+    end
+  end
+
+  it 'diagnoses invalid issuer authorities without displaying configuration values' do
+    options = { OIDC_ENABLED: 'true', OIDC_CLIENT_ID: 'qbop', OIDC_CLIENT_SECRET: 'private-client-marker',
+                OIDC_PUBLIC_URL: 'https://app.example.com' }
+    { 'https://[::1]:65536' => /port must be between/, 'https://192.0.2.999' => /valid IPv4/,
+      'https://[:::1]' => /valid URL/, 'https://*.example.org' => /without wildcards/,
+      'https://private-url-marker@[::1]' => /without credentials/, 'https://[::1]?private-url-marker' => /query/,
+      'https://[::1]#private-url-marker' => /fragment/ }.each do |url, diagnostic|
+      expect { config(options.merge(OIDC_ISSUER: url)) }.to raise_error(described_class::Error) do |error|
+        expect(error.message).to start_with('OIDC_ISSUER').and match(diagnostic)
+        expect(error.full_message).not_to include('private-url-marker', 'private-client-marker')
+      end
+    end
+    expect(config(OIDC_ISSUER: 'https://[:::1]').oidc_issuer_origin).to be_nil
+  end
+
   it 'requires HTTPS for the issuer because discovery and back-channel credentials require TLS' do
     expect do
       config(
@@ -105,6 +133,21 @@ RSpec.describe Framework::AuthenticationConfig do # rubocop:disable Metrics/Bloc
     %i[OIDC_ISSUER OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_PUBLIC_URL].each do |key|
       expect { config(base.merge(key => nil)) }
         .to raise_error(described_class::Error, /#{key} must be set/)
+    end
+  end
+
+  %i[OIDC_ISSUER OIDC_PUBLIC_URL].each do |setting|
+    it "discards the parser cause for malformed #{setting}" do
+      options = { OIDC_ENABLED: 'true', OIDC_ISSUER: 'https://id.example.com',
+                  OIDC_PUBLIC_URL: 'https://app.example.com', OIDC_CLIENT_ID: 'qbop',
+                  OIDC_CLIENT_SECRET: 'private-client-marker' }
+      options[setting] = 'https://private-url-marker:bad password@example.test/'
+      expect { config(options) }.to raise_error(described_class::Error) do |error|
+        expect(error.message).to include(setting.to_s, 'valid URL')
+        expect(error.message).not_to include('private-url-marker', 'private-client-marker')
+        expect(error.full_message).not_to include('private-url-marker', 'private-client-marker')
+        expect(error.cause).to be_nil
+      end
     end
   end
 

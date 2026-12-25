@@ -17,6 +17,7 @@ RSpec.describe ApiKey do # rubocop:disable Metrics/BlockLength
     expect(token).to match(/\Aqbop_[0-9a-f]{64}\z/)
     expect(described_class::TOKEN_BYTES).to be >= 32
     expect(api_key.name).to eq('home assistant')
+    expect(api_key.scope).to eq('read')
     expect(api_key.token_prefix).to eq(token[0, 13])
     expect(api_key.token_digest).to eq(Digest::SHA256.hexdigest(token))
     expect(api_key.created_at).to be_within(0.001).of(created_at)
@@ -39,6 +40,34 @@ RSpec.describe ApiKey do # rubocop:disable Metrics/BlockLength
     expect { described_class.issue('x' * 101) }
       .to raise_error(ArgumentError, 'name cannot exceed 100 characters')
     expect(described_class.count).to eq(0)
+  end
+
+  it 'rejects an unrecognized scope without creating a key' do
+    expect { described_class.issue('client', scope: 'invalid') }.to raise_error(described_class::InvalidScope)
+    expect(described_class.count).to eq(0)
+  end
+
+  it 'preserves legacy key authentication and metadata across the scope migration' do
+    db = Sequel.sqlite
+    Sequel::Migrator.run(db, 'db/migrate', target: 13)
+    token = "qbop_#{'a' * 64}"
+    time = Time.local(2026, 1, 1)
+    attributes = {
+      name: 'legacy client', token_digest: Digest::SHA256.hexdigest(token), token_prefix: token[0, 13],
+      created_at: time, last_used_at: time + 60
+    }
+    id = db[:api_keys].insert(attributes)
+    Sequel::Migrator.run(db, 'db/migrate')
+    migrated_keys = Class.new(described_class).set_dataset(db[:api_keys])
+
+    expect(migrated_keys[id].values).to eq(attributes.merge(id: id, scope: 'both'))
+    authenticated = migrated_keys.authenticate(token, now: time + 120)
+    expect(authenticated.id).to eq(id)
+    expect(authenticated.allows?('read')).to be(true)
+    expect(authenticated.allows?('wireguard')).to be(true)
+    expect(migrated_keys[id].last_used_at).to eq(time + 120)
+  ensure
+    db&.disconnect
   end
 
   it 'updates last use only when the complete token authenticates successfully' do

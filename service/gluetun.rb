@@ -1,18 +1,26 @@
-require_relative 'gluetun_url'
+require_relative 'integration_http'
 
 module Service
   # Observes a single forwarded port through Gluetun's control API.
   class Gluetun
     REQUEST_TIMEOUT = { open_timeout: 5, timeout: 10 }.freeze
 
-    class PortError < StandardError; end
+    class PortError < IntegrationError; end
+
+    class ConfigurationError < PortError
+      include IntegrationError::InvalidConfiguration
+    end
 
     def initialize(config)
       @conn = faraday_conn(config)
     rescue PortError
       raise
+    rescue IntegrationError::InvalidConfiguration => e
+      raise ConfigurationError.safe(IntegrationError.describe(e)), cause: nil
+    rescue IntegrationError => e
+      raise PortError.safe(IntegrationError.describe(e)), cause: nil
     rescue StandardError => e
-      raise PortError, "Gluetun configuration failed (#{e.class})", cause: nil
+      raise PortError.safe("Gluetun configuration failed (#{e.class})"), cause: nil
     end
 
     def name
@@ -21,41 +29,34 @@ module Service
 
     def current_port
       response = @conn.get('v1/portforward')
-      raise PortError, "Gluetun control API returned HTTP #{response.status}" unless response.status.between?(200, 299)
+      unless response.status.between?(200, 299)
+        raise PortError.safe("Gluetun control API returned HTTP #{response.status}")
+      end
 
       parse_port(response.body)
     rescue PortError
       raise
     rescue StandardError => e
       # Client errors and their causes may contain credentials or request details.
-      raise PortError, "Gluetun control API request failed (#{e.class})", cause: nil
+      raise PortError.safe("Gluetun control API request failed (#{e.class})"), cause: nil
     end
 
     private
 
     def faraday_conn(config)
-      Faraday.new(
-        url: base_url(config[:gluetun_addr]),
-        ssl: { verify: config[:gluetun_ssl_verify] },
-        request: REQUEST_TIMEOUT
-      ) { |faraday| authenticate(faraday, config) }
-    end
-
-    def base_url(address)
-      uri = GluetunUrl.parse(address)
-      uri.user = nil
-      uri.to_s
-    rescue GluetunUrl::InvalidBaseUrl => e
-      raise PortError, e.message, cause: nil
+      IntegrationHttp.connection(
+        config[:gluetun_addr],
+        setting: 'GLUETUN_ADDR', timeout: REQUEST_TIMEOUT, verify: config[:gluetun_ssl_verify], allow_userinfo: true
+      ) do |faraday|
+        authenticate(faraday, config)
+      end
     end
 
     def authenticate(faraday, config)
-      # Use only the explicit authentication settings.
-      faraday.headers.delete('Authorization')
       api_key, user, password = config.values_at(:gluetun_api_key, :gluetun_user, :gluetun_pass)
       if !api_key.to_s.strip.empty?
         validate_credential(api_key, 'GLUETUN_API_KEY')
-        faraday.headers['X-API-Key'] = api_key
+        faraday.headers['X-API-Key'] = api_key.dup.freeze
       else
         authenticate_basic(faraday, user, password)
       end
@@ -67,12 +68,12 @@ module Service
       return if user_blank && password_blank
 
       if user_blank || password_blank
-        raise PortError, 'GLUETUN_USER and GLUETUN_PASS must both be configured for Basic authentication', cause: nil
+        raise ConfigurationError.safe('GLUETUN_USER and GLUETUN_PASS must both be configured for Basic authentication')
       end
 
       validate_credential(user, 'GLUETUN_USER')
       validate_credential(password, 'GLUETUN_PASS')
-      faraday.request :authorization, :basic, user, password
+      faraday.headers['Authorization'] = Faraday::Utils.basic_header_from(user, password)
     end
 
     def blank_credential?(value)
@@ -82,7 +83,7 @@ module Service
     def validate_credential(value, setting)
       return if value.is_a?(String) && value.valid_encoding? && !value.match?(/[[:cntrl:]]/)
 
-      raise PortError, "#{setting} must be a string without control characters"
+      raise ConfigurationError.safe("#{setting} must be a string without control characters")
     end
 
     def single_port_list?(ports, port)
@@ -90,17 +91,21 @@ module Service
     end
 
     def parse_port(body)
-      result = JSON.parse(body)
-      unless result.is_a?(Hash) && result['port'].is_a?(Integer) && result['port'].between?(1, 65_535)
-        raise PortError, 'Gluetun response did not contain a valid integer port in 1-65535'
+      validate_port(JSON.parse(body))
+    rescue JSON::ParserError
+      raise PortError.safe('Gluetun control API returned malformed JSON'), cause: nil
+    end
+
+    def validate_port(result)
+      port = result['port'] if result.is_a?(Hash)
+      unless port.is_a?(Integer) && port.between?(1, 65_535)
+        raise PortError.safe('Gluetun response did not contain a valid integer port in 1-65535')
       end
-      if result.key?('ports') && !single_port_list?(result['ports'], result['port'])
-        raise PortError, 'Gluetun response must contain exactly one forwarded port'
+      if result.key?('ports') && !single_port_list?(result['ports'], port)
+        raise PortError.safe('Gluetun response must contain exactly one forwarded port')
       end
 
-      result['port']
-    rescue JSON::ParserError
-      raise PortError, 'Gluetun control API returned malformed JSON', cause: nil
+      port
     end
   end
 end
