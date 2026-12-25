@@ -1,6 +1,5 @@
 require_relative '../service/port_source'
 require_relative '../service/synchronization_configuration'
-require_relative '../service/synchronization_health'
 
 require_relative '../service/opnsense'
 require_relative '../service/proton_wireguard'
@@ -280,10 +279,8 @@ module Framework
     route_setting :api_key_scope, 'read'
     get '/health' do
       config = synchronization_configuration
-      worker, health = Service::SynchronizationHealth::INSTANCE.status(config)
-      if health['opnsense'] == 200 &&
-         !Service::SynchronizationConfiguration.opnsense_status_source(@synchronization_settings)
-        health['opnsense'] = 503
+      worker, health = Service::SynchronizationConfiguration.health_status(config) do
+        Service::SynchronizationConfiguration.opnsense_status_source(@synchronization_settings)
       end
       status health.value?(503) ? 503 : 200
 

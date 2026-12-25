@@ -6,8 +6,13 @@
   <% end %>
 </p>
 <% end %>
-<h4><em><%= h(@port_source_name == 'proton' ? 'protonvpn' : @port_source_name) %></em> <span class="<%= @port_connected ? 'green-dot' : 'red-dot' %>"></span></h4>
+<h4><em><%= h(@port_source_name == 'proton' ? 'protonvpn' : @port_source_name) %></em>
+  <%= erb :_health_indicator, layout: false, locals: { readiness: @health['protonvpn'], ready_label: 'Forwarded port ready' } %>
+</h4>
 <blockquote>
+  <% if @health['protonvpn'] == 503 %>
+  <%= h(port_source_attention) %> <a href="/logs">View logs</a><br>
+  <% end %>
   <% if @port_stats.source_id %>
   current port: <%= h(@port_stats.current_port) %><br>
   last changed: <%= h(@port_stats.updated_at || 'unknown') %><br>
@@ -18,26 +23,30 @@
   <% end %>
 </blockquote>
 
-<h4><em>opnsense</em> <span class="<%= @opn_connected ? 'green-dot' : 'red-dot' %>"></span></h4>
+<h4><em>opnsense</em>
+  <%= erb :_health_indicator, layout: false, locals: { readiness: @health['opnsense'], ready_label: 'Saved alias reconciled' } %>
+</h4>
 <blockquote>
-  <% if @opn_skip %>
+  <% if @health['opnsense'] == 'skipped' %>
   disabled
   <% else %>
   alias port: <%= h(@opn_saved_port || 'unknown') %><br>
-  apply: <%= h(@opn_apply_status) %><br>
+  <% if @opn_attention %><%= h(@opn_attention) %> <a href="/logs">View logs</a><br><% end %>
   last updated: <%= h(@opn_stats.updated_at || 'unknown') %><br>
   last checked: <%= h(@opn_stats.last_checked || 'unknown') %><br>
   &#916;: <%= h(@opn_delta) %>
   <% end %>
 </blockquote>
 
-<h4><em>qbittorrent</em> <span class="<%= @qbit_connected ? 'green-dot' : 'red-dot' %>"></span></h4>
+<h4><em>qbittorrent</em>
+  <%= erb :_health_indicator, layout: false, locals: { readiness: @health['qbit'], ready_label: 'Forwarded port synchronized' } %>
+</h4>
 <blockquote>
-  <% if @qbit_skip %>
+  <% if @health['qbit'] == 'skipped' %>
   disabled
   <% else %>
   current port: <%= h(@qbit_stats.current_port) %><br>
-  <% if @transition %>sync: <%= h(@transition.sync_status('qbit')) %><br><% end %>
+  <% if @qbit_attention %><%= h(@qbit_attention) %> <a href="/logs">View logs</a><br><% end %>
   last changed: <%= h(@qbit_stats.updated_at || 'unknown') %><br>
   last checked: <%= h(@qbit_stats.last_checked || 'unknown') %><br>
   &#916;: <%= h(@qbit_delta) %>

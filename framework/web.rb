@@ -417,6 +417,7 @@ module Framework
       stats = Stat.by_source_name
 
       config = Service::SynchronizationConfiguration.current(settings_service)
+      @worker, @health = Service::SynchronizationConfiguration.health_status(config) { opnsense_status_source }
       configured = Service::SynchronizationConfiguration.resolve(settings_service)
       @synchronization_restart_required = config.source_or_skip_changed?(configured)
       @configured_port_source = configured.port_source
@@ -427,41 +428,61 @@ module Framework
       )
       @qbit_stats = stats['qbit']
 
-      @port_connected = helpers.connected_to_service?(@port_stats.last_checked, loop_frequency: config.loop_freq)
-      @qbit_connected = helpers.connected_to_service?(@qbit_stats.last_checked, loop_frequency: config.loop_freq)
-
       @port_delta = helpers.time_delta_to_s(@port_stats.last_checked, @port_stats.updated_at)
       @qbit_delta = helpers.time_delta_to_s(@qbit_stats.last_checked, @qbit_stats.updated_at)
-
-      @opn_skip = config.opnsense_skip
-      @qbit_skip = config.qbit_skip
 
       @port_longest_time_on_same_port = helpers.seconds_to_s(@port_stats.same_port)
       @opn_longest_time_on_same_port = helpers.seconds_to_s(stats['opnsense']&.same_port || 0)
       @qbit_longest_time_on_same_port = helpers.seconds_to_s(@qbit_stats.same_port)
 
-      @transition = PortTransition.where(new_port: @port_stats.current_port,
-                                         source_name: @port_source_name).order(Sequel.desc(:id)).first
-      load_opnsense_status(config, helpers)
+      @qbit_attention = qbit_attention if @health['qbit'] == 503
+      load_opnsense_status(helpers) unless @health['opnsense'] == 'skipped'
     end
 
-    def load_opnsense_status(config, helpers)
-      target = Service::SynchronizationConfiguration.opnsense_status_source(settings_service)
+    def opnsense_status_source
+      return @opnsense_status_source if defined?(@opnsense_status_source)
+
+      @opnsense_status_source = Service::SynchronizationConfiguration.opnsense_status_source(settings_service)
+    end
+
+    def load_opnsense_status(helpers)
+      target = opnsense_status_source
       @opn_stats = target&.opnsense_status_stat || Stat::Snapshot.new(
         source_id: nil, source_name: 'opnsense', current_port: 0, same_port: 0, updated_at: nil, last_checked: nil
       )
-      @opn_connected = helpers.connected_to_service?(@opn_stats.last_checked, loop_frequency: config.loop_freq)
       @opn_delta = helpers.time_delta_to_s(@opn_stats.last_checked, @opn_stats.updated_at)
       @opn_saved_port = target&.opnsense_saved_port
-      @opn_apply_status = opnsense_apply_status(target)
+      @opn_attention = opnsense_attention(target) if @health['opnsense'] == 503
     end
 
-    def opnsense_apply_status(target)
-      return 'unknown' unless target
-      return 'pending' if target.pending_apply_port
+    def opnsense_attention(target)
+      return 'Waiting for a saved alias read.' unless target
 
-      acknowledged_port = target.opnsense_acknowledged_port
-      acknowledged_port && acknowledged_port == @port_stats.current_port ? 'acknowledged' : 'unknown'
+      port = @port_stats.current_port
+      transition = PortTransition.latest_for_port(port, @port_source_name, target: target.counter.opnsense_target)
+      return 'Alias reconciliation failed.' if transition&.sync_status('opnsense') == 'error'
+      return 'Alias apply pending.' if port && target.pending_apply_port == port
+
+      'Waiting for current alias reconciliation.'
+    end
+
+    def qbit_attention
+      transition = PortTransition.latest_for_port(@port_stats.current_port, @port_source_name)
+      case transition&.sync_status('qbit')
+      when 'pending' then 'Port sync pending.'
+      when 'error' then 'Port sync failed.'
+      else 'Waiting for current port reconciliation.'
+      end
+    end
+
+    def port_source_attention
+      case @worker
+      when :starting then 'Waiting for the synchronization worker to start.'
+      when :configuration_error then 'Correct the configuration and restart qbop.'
+      when :retrying then 'The synchronization worker is retrying.'
+      when :stopped then 'The synchronization worker is stopped.'
+      else 'Waiting for a fresh forwarded port.'
+      end
     end
 
     def load_logs

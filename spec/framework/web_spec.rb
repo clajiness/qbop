@@ -8,6 +8,7 @@ require_relative '../support/settings_secret_helper'
 require_relative '../../service/helpers'
 require_relative '../../framework/uptime'
 require_relative '../../framework/web'
+require_relative '../../framework/api'
 require_relative '../../framework/cache_policy'
 
 SpecDatabase.reset!
@@ -16,6 +17,8 @@ Framework::Web.set :run, false
 Framework::Web.set :views, File.expand_path('../../views', __dir__)
 
 RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
+  let(:worker_health) { Service::SynchronizationHealth.new }
+
   def web_request
     @web_request ||= Rack::MockRequest.new(lambda do |env|
       env['qbop.auth_config'] = Framework::AuthenticationConfig.new
@@ -25,6 +28,23 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       env['rodauth'] = rodauth
       Framework::CachePolicy.new(described_class).call(env)
     end)
+  end
+
+  def api_health
+    token = (@health_token ||= ApiKey.issue('dashboard health', scope: 'read').token)
+    api = Rack::MockRequest.new(Framework::API).get('/api/health', 'HTTP_AUTHORIZATION' => "Bearer #{token}")
+    JSON.parse(api.body).fetch('health')
+  end
+
+  def expect_dashboard_readiness(source, opnsense, qbit, path: '/partials/status')
+    expect(api_health).to eq('protonvpn' => source, 'opnsense' => opnsense, 'qbit' => qbit)
+
+    colors = { 200 => 'green', 503 => 'red', 'skipped' => 'gray' }
+    dashboard = web_request.get(path)
+    indicators = dashboard.body.scan(/class="(green|red|gray)-dot" role="img" aria-label="[^"]+"/).flatten
+    expect(indicators)
+      .to eq([source, opnsense, qbit].map { |check| colors.fetch(check) })
+    dashboard
   end
 
   around do |example| # rubocop:disable Metrics/BlockLength
@@ -62,6 +82,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
 
   before do
     SpecDatabase.reset!
+    stub_const('Service::SynchronizationHealth::INSTANCE', worker_health)
     %w[proton opnsense qbit].each do |name|
       source = Source.create(name: name)
       Stat.create(source_id: source.id, current_port: 12_345, same_port: 60)
@@ -170,7 +191,9 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     settings.set(:opnsense_skip, true)
     settings.set(:qbit_skip, true)
 
-    disabled_section = ->(name) { %r{<em>#{name}</em>[^\n]+</h4>\s*<blockquote>\s*disabled\s*</blockquote>} }
+    disabled_section = lambda do |name|
+      %r{<em>#{name}</em>\s*<span class="gray-dot"[^>]+></span>\s*</h4>\s*<blockquote>\s*disabled\s*</blockquote>}
+    end
     %w[/ /partials/status].each do |path|
       response = web_request.get(path)
       expect(response.body).to match(disabled_section.call('opnsense')).and match(disabled_section.call('qbittorrent'))
@@ -228,6 +251,68 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.body).to include('unknown')
   end
 
+  %w[light dark].each do |theme|
+    it "renders accessible readiness indicators in the #{theme} theme" do
+      ENV.update('UI_MODE' => theme, 'OPN_SKIP' => 'true')
+      worker_health.worker = :running
+      worker_health.observed(12_345, at: Framework::Lifecycle.clock)
+
+      page = expect_dashboard_readiness(200, 'skipped', 503, path: '/')
+      expect(page.body).to include("/css/#{theme}.css", 'aria-label="Disabled"', 'aria-label="Not ready"',
+                                   'aria-label="Forwarded port ready"', 'sse:status_changed, sse:refresh')
+      expect(File.read(File.expand_path("../../public/css/#{theme}.css", __dir__)))
+        .to match(/\.gray-dot\s*\{\s*background-color:/)
+    end
+  end
+
+  it 'waits for current-process reconciliation on startup and restart despite persisted success' do
+    target = SpecDatabase.observe_opnsense_status!
+    target.set_pending_apply(12_345, [])
+    target.complete_opnsense_apply(12_345)
+    Stat.dataset.update(last_checked: Time.now)
+    worker_health.worker = :starting
+    expect_dashboard_readiness(503, 503, 503, path: '/')
+
+    worker_health.worker = :running
+    worker_health.observed(12_345, at: Framework::Lifecycle.clock)
+    expect_dashboard_readiness(200, 503, 503)
+
+    worker_health.reconciled(:opnsense, 12_345)
+    worker_health.reconciled(:qbit, 12_345)
+    ready = expect_dashboard_readiness(200, 200, 200)
+    expect(ready.body).to include('aria-label="Saved alias reconciled"', 'aria-label="Forwarded port synchronized"')
+    expect(ready.body).not_to include('apply: acknowledged', 'sync: synced', 'View logs', 'running port:')
+
+    worker_health.worker = :starting
+    expect_dashboard_readiness(503, 503, 503)
+    worker_health.worker = :running
+    worker_health.observed(12_345, at: Framework::Lifecycle.clock)
+    expect_dashboard_readiness(200, 503, 503)
+  end
+
+  it 'refreshes readiness as the forwarded port changes, expires and recovers' do
+    now = 100
+    allow(Framework::Lifecycle).to receive(:clock) { now }
+    SpecDatabase.observe_opnsense_status!
+    worker_health.worker = :running
+    worker_health.observed(12_345, at: now)
+    worker_health.reconciled(:opnsense, 12_345)
+    worker_health.reconciled(:qbit, 12_345)
+    expect_dashboard_readiness(200, 200, 200, path: '/')
+
+    worker_health.observed(23_456, at: now)
+    expect_dashboard_readiness(200, 503, 503)
+    worker_health.reconciled(:qbit, 23_456)
+    expect_dashboard_readiness(200, 503, 200)
+
+    now += Service::Proton::LEASE_SECONDS
+    expect_dashboard_readiness(503, 503, 503)
+    worker_health.observed(23_456, at: now)
+    expect_dashboard_readiness(200, 503, 200)
+    worker_health.reconciled(:opnsense, 23_456)
+    expect_dashboard_readiness(200, 200, 200)
+  end
+
   it 'renders Gluetun status from its own state and synchronization history' do
     ENV['PORT_SOURCE'] = 'gluetun'
     source = Source.create(name: 'gluetun')
@@ -243,7 +328,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     response = web_request.get('/')
 
     expect(response.status).to eq(200)
-    expect(response.body).to include('<em>gluetun</em>', 'current port: 51820', 'sync: pending')
+    expect(response.body).to include('<em>gluetun</em>', 'current port: 51820', 'Port sync pending.')
     expect(response.body).not_to include('<em>protonvpn</em>', 'sync: skipped')
     expect(web_request.get('/history').body).to include('<th>source</th>', '<td>gluetun</td>', '<td>proton</td>')
   end
@@ -273,45 +358,66 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       response = web_request.get('/partials/status')
       expect(response.status).to eq(200)
       expect(response.body.split('<em>opnsense</em>').last.split('<em>qbittorrent</em>').first)
-        .to include('alias port: 34567', 'apply: pending')
-      expect(response.body.split('<em>qbittorrent</em>').last).to include('sync: synced')
+        .to include('alias port: 34567', 'Alias apply pending.')
+      expect(response.body.split('<em>qbittorrent</em>').last).to include('Waiting for current port reconciliation.')
       expect(old_history.refresh.values).to eq(old_values)
 
       # Acquisition outages leave the last assignment and pending target intact.
       source.stat.update(last_checked: Time.now - 10_000)
-      expect(web_request.get('/partials/status').body).to include('apply: pending')
+      expect(web_request.get('/partials/status').body).to include('Alias apply pending.')
       expect(Source[name: 'opnsense'].pending_apply_port).to eq(23_456)
 
       PortTransition.mark_opnsense_apply_acknowledged(23_456, transition_ids: target.pending_apply_transition_ids)
       target.complete_opnsense_apply(23_456)
       response = web_request.get('/partials/status')
-      expect(response.body).to include('alias port: 23456', 'apply: acknowledged')
-      expect(response.body).not_to include('apply: pending')
+      expect(response.body).to include('alias port: 23456', 'Waiting for current alias reconciliation.')
+      expect(response.body).not_to include('Alias apply pending.')
       expect(old_history.refresh.values).to eq(old_values)
     end
   end
 
   it 'shows pending apply work even when the selected source has no transition history' do
     target = SpecDatabase.observe_opnsense_status!
-    target.set_pending_apply(23_456, [])
+    target.set_pending_apply(Source[name: 'proton'].get_current_port, [])
 
-    expect(web_request.get('/partials/status').body).to include('apply: pending')
+    expect(web_request.get('/partials/status').body).to include('Alias apply pending.')
   end
 
-  it 'stops showing pending after clearing a marker for a replaced port' do
-    history = PortTransition.record_transition(
-      previous_port: 23_456, new_port: 12_345, opnsense_skipped: false, qbit_skipped: false
-    )
-    PortTransition.mark_synced('opnsense', 12_345)
+  it 'reports the current port failure while preserving an older recovery marker' do
     target = SpecDatabase.observe_opnsense_status!
-    target.set_pending_apply(23_456, [history.id])
-    expect(web_request.get('/partials/status').body).to include('apply: pending')
+    scope = target.counter.opnsense_target
+    older = PortTransition.record_transition(
+      previous_port: 12_345, new_port: 23_456, opnsense_skipped: false, qbit_skipped: false, opnsense_target: scope
+    )
+    current = PortTransition.record_transition(
+      previous_port: 23_456, new_port: 34_567, opnsense_skipped: false, qbit_skipped: false, opnsense_target: scope
+    )
+    Source[name: 'proton'].set_current_port(current.new_port)
+    target.observe_opnsense_saved_port(older.new_port)
+    target.set_pending_apply(older.new_port, [older.id])
+    target.stage_opnsense_save(current.new_port, current.id)
+    PortTransition.mark_error('opnsense', current.new_port, target: scope)
 
-    target.clear_pending_apply
+    response = expect_dashboard_readiness(503, 503, 503)
+    expect(response.body).to include('alias port: 23456', 'Alias reconciliation failed.')
+    expect(response.body).not_to include('Alias apply pending.')
+    expect(target.refresh.pending_apply_port).to eq(older.new_port)
+    expect(target.pending_apply_transition_ids).to eq([older.id])
+    expect(target.unresolved_opnsense_save_ids(current.new_port)).to eq([current.id])
+    expect(older.refresh.sync_status('opnsense')).to eq('pending')
+    expect(current.refresh.sync_status('opnsense')).to eq('error')
+  end
+
+  it 'ignores pending work and failures for other ports or OPNsense targets' do
+    target = SpecDatabase.observe_opnsense_status!
+    target.set_pending_apply(23_456, [])
+    PortTransition.record_transition(previous_port: 23_456, new_port: 12_345, opnsense_skipped: false,
+                                     qbit_skipped: false, opnsense_target: 'different-target')
+    PortTransition.mark_error('opnsense', 12_345, target: 'different-target')
 
     response = web_request.get('/partials/status')
-    expect(response.body).to include('apply: unknown')
-    expect(response.body).not_to include('apply: pending')
+    expect(response.body).to include('Waiting for current alias reconciliation.')
+    expect(response.body).not_to include('Alias apply pending.', 'Alias reconciliation failed.')
   end
 
   it 'masks Gluetun credentials on the about page' do
@@ -398,7 +504,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       page = web_request.get(path).body
       expect(page).to include(Rack::Utils.escape_html(value))
       expect(page).not_to include(value, '&amp;amp;')
-      expect(page).to include('<span class="red-dot"></span>') unless path.include?('history')
+      expect(page).to include('<span class="red-dot" role="img"') unless path.include?('history')
     end
   end
 
@@ -856,11 +962,21 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       expect(response.status).to eq(200)
       expect(response.body).to include('<!doctype html>', script.delete_prefix('public'))
       expect(response.body.scan('sse-connect="/events"').length).to eq(1)
-      trigger = region == 'logs' ? 'sse:refresh' : "sse:#{region}_changed, sse:refresh"
+      trigger = {
+        'status' => 'sse:status_changed, sse:refresh, every 15s',
+        'history' => 'sse:history_changed, sse:refresh',
+        'logs' => 'sse:refresh'
+      }.fetch(region)
       expect(response.body).to include("hx-trigger=\"#{trigger}\"")
       expect(response.body).not_to include('http-equiv="refresh"', 'name="refresh"', 'window.location.reload')
     end
     expect(web_request.get('/about').body).not_to include('sse-connect=')
+  end
+
+  it 'queues only the latest dashboard refresh when the timer and SSE events overlap' do
+    page = web_request.get('/')
+    region = page.body[/<div id="status"[^>]*>/m]
+    expect(region).to include('hx-get="/partials/status"', 'hx-sync="this:queue last"')
   end
 
   it 'renders current status and synchronization progress as an uncached partial' do
@@ -868,7 +984,9 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       previous_port: 11_111, new_port: 12_345, opnsense_skipped: false, qbit_skipped: false
     )
     pending = web_request.get('/partials/status')
-    expect(pending.body).to include('alias port: unknown', 'apply: unknown', 'last updated: unknown', 'sync: pending')
+    expect(pending.body).to include(
+      'alias port: unknown', 'Waiting for a saved alias read.', 'last updated: unknown', 'Port sync pending.'
+    )
     expect(pending.body).not_to include('running port:', 'last configuration update:')
 
     target = SpecDatabase.observe_opnsense_status!
@@ -878,13 +996,16 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     response = web_request.get('/partials/status')
     expect(response.status).to eq(200)
     expect(response['cache-control']).to eq('private, no-store')
-    expect(response.body).to include('alias port: 12345', 'apply: acknowledged', 'sync: pending')
+    expect(response.body).to include(
+      'alias port: 12345', 'Waiting for current alias reconciliation.', 'Port sync pending.'
+    )
     expect(response.body).not_to include('<!doctype', '<script', 'terminal-nav', '<form')
 
     PortTransition.mark_error('qbit', transition.new_port)
-    expect(web_request.get('/partials/status').body).to include('sync: error')
+    expect(web_request.get('/partials/status').body).to include('Port sync failed.')
     PortTransition.mark_synced('qbit', transition.new_port)
-    expect(web_request.get('/partials/status').body).to include('sync: synced', 'apply: acknowledged')
+    expect(web_request.get('/partials/status').body).to include('Waiting for current port reconciliation.',
+                                                                'Waiting for current alias reconciliation.')
   end
 
   it 'keeps log count and ordering in live requests and escapes logged HTML' do

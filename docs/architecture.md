@@ -18,7 +18,7 @@ The data volume holds `qbop.sqlite3`, including the account, active sessions, AP
 
 History keeps the last 500 forwarded-port transitions across sources. Gluetun uses a source record separate from Proton. See [migration history](upgrading.md#port-source-history-and-pending-applies) for how existing transitions are labeled.
 
-Stats and history show downstream synchronization status for OPNsense and qBittorrent:
+History records downstream synchronization results for OPNsense and qBittorrent:
 
 | Status | Meaning |
 | :--- | :--- |
@@ -27,7 +27,11 @@ Stats and history show downstream synchronization status for OPNsense and qBitto
 | `error` | The most recent synchronization write failed; check the logs for the detailed reason. |
 | `skipped` | The integration was skipped. |
 
-The dashboard labels skipped integrations `disabled`. For an enabled OPNsense integration, `alias port` is the last observed saved port for the configured destination and alias. The panel also shows the current apply status and the time of the last configuration update. Until the configured target has a usable observation, the panel shows unknown values and API stats use the startup values, including `current_port: 0`. Health requires a fresh acknowledged apply or an exact saved-alias match to the existing acknowledgment for the current forwarded port. After a successful read, the panel can still show `pending` during port-source outages.
+The dashboard indicators use the same per-integration readiness checks as `/api/health`. Green indicates a fresh forwarded-port observation or fresh reconciliation of that port. Red indicates readiness is missing, such as during startup, a port change, pending or failed reconciliation, or after a check expires. Gray indicates an explicitly disabled integration. Red indicators show a status message and a link to Logs. Ports, timestamps, deltas and historical records remain visible for diagnostics.
+
+For an enabled OPNsense integration, `alias port` is the last observed saved port for the configured destination and alias, and `last updated` is the time of the last configuration update. Until the configured target has a usable observation, the panel shows unknown values and API stats use the startup values, including `current_port: 0`. Readiness requires a fresh acknowledged apply or a fresh exact match against the existing acknowledgment for the current forwarded port. Pending apply work can remain visible during port-source outages.
+
+The dashboard reports pending applies and recorded failures for the last observed forwarded port and the configured OPNsense target. History retains earlier reconciliation results.
 
 History keeps the recorded result for each transition. Timestamps in the `opnsense` column record completed configuration work. The running firewall port is unknown. The OPNsense API history fields `status` and `synced_at` retain their existing format. In API stats, `opnsense.current_port` reports the saved alias until the selected target has an acknowledged configuration update. Afterward it reports the tracked configuration port and can lag a later saved change while its apply is pending.
 
@@ -64,6 +68,8 @@ job -> committed model change / log write -> publish event -> SSE -> HTMX GET ->
 ```
 
 Live logs use the centralized file logger. Changes made to the log file outside qbop do not publish notifications. During bursts, the browser waits 500 ms after the last event before refreshing. Reconnecting refreshes immediately.
+
+The dashboard also fetches `/partials/status` every 15 seconds so readiness can expire on screen between events. It runs one status request at a time and queues only the latest refresh. These requests do not extend the browser session's idle timer.
 
 ### Server process and event limits
 

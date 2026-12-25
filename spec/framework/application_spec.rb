@@ -416,7 +416,11 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     sessions = DB[:account_active_session_keys]
     sessions.update(last_use: Sequel.lit("datetime(CURRENT_TIMESTAMP, '-10 seconds')"))
     previous = sessions.get(:last_use)
-    expect(client.get('/partials/status')['set-cookie']).to be_nil
+    2.times do
+      partial = client.get('/partials/status', 'HTTP_HX_REQUEST' => 'true')
+      expect(partial.status).to eq(200)
+      expect(partial['set-cookie']).to be_nil
+    end
     expect(client.get('/js/live-session.js')['set-cookie']).to be_nil
     expect(sessions.get(:last_use)).to eq(previous)
     expect(client.get('/account').status).to eq(200)

@@ -8,20 +8,25 @@
   --code-bg-color: #3f3f44;
 }
 
-.red-dot {
+.red-dot,
+.green-dot,
+.gray-dot {
   height: 10px;
   width: 10px;
-  background-color: #ff0000;
   border-radius: 50%;
   display: inline-block;
 }
 
+.red-dot {
+  background-color: #ff0000;
+}
+
 .green-dot {
-  height: 10px;
-  width: 10px;
   background-color: #00ff00;
-  border-radius: 50%;
-  display: inline-block;
+}
+
+.gray-dot {
+  background-color: #a3abba;
 }
 
 .nav-logout-form {

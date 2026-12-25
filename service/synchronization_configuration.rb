@@ -35,6 +35,12 @@ module Service
       @mutex.synchronize { @snapshot } || resolve(settings)
     end
 
+    def self.health_status(config)
+      worker, checks = SynchronizationHealth::INSTANCE.status(config)
+      checks['opnsense'] = 503 if checks['opnsense'] == 200 && !yield
+      [worker, checks]
+    end
+
     def self.reset
       @mutex.synchronize do
         @snapshot = nil

@@ -56,7 +56,7 @@ qbop keeps the forwarded port from ProtonVPN or Gluetun in sync with an OPNsense
    docker compose restart qbop
    ```
 
-The UI stays available while synchronization is being configured. The dashboard and [authenticated health endpoint](#api) reflect successful checks as they complete.
+The UI stays available while synchronization is being configured. The dashboard uses the same readiness checks as the [authenticated health endpoint](#api). Green means the source observation or integration reconciliation is current, red means attention is needed, and gray means the integration is disabled.
 
 ## Installation
 
@@ -399,7 +399,7 @@ Invalid pagination values use the defaults above.
 
 - **Gluetun worker reports `configuration_error`.** Check for an invalid control API URL, incomplete Basic credentials, or malformed credential values. Correct the settings and restart. If qbop asks you to confirm the destination, activate it in Settings first. The web UI remains available.
 - **Gluetun fails during a poll.** For HTTP 401 or 403, check the credentials and endpoint permissions. For connection or TLS errors, check network reachability and trust. For an invalid response, check that Gluetun returns one forwarded port. qbop keeps the last valid port in its statistics and retries on the next loop.
-- **OPNsense status is pending or unknown.** The dashboard's **alias port** is the last observed saved value. A successful apply means OPNsense acknowledged reconfiguration and the saved alias matched on readback. The running firewall port is unknown. [Status and recovery details](docs/architecture.md#history-and-synchronization-status)
+- **OPNsense shows a red indicator.** Follow the status message and check **logs** for details. The dashboard's **alias port** is the last observed saved value. A successful apply means OPNsense acknowledged reconfiguration and the saved alias matched on readback. The running firewall port is unknown. [Status and recovery details](docs/architecture.md#history-and-synchronization-status)
 - **Sign-in or live updates fail behind a proxy.** Check the public origin, forwarded headers, and streaming of `/events`. [Browser security and reverse proxies](docs/security.md#browser-security-and-reverse-proxies)
 
 ### Logging

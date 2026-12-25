@@ -644,8 +644,8 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
 
     def expect_unobserved_opnsense_status # rubocop:disable Metrics/AbcSize
       page = @client.get('/partials/status')
-      expect(page.body).to include('alias port: unknown', 'apply: unknown')
-      expect(page.body).not_to include('apply: acknowledged', 'apply: pending', 'alias port: 51820')
+      expect(page.body).to include('alias port: unknown', 'Waiting for a saved alias read.')
+      expect(page.body).not_to include('Saved alias reconciled', 'Alias apply pending.', 'alias port: 51820')
       stats = JSON.parse(status_api_get('/api/stats').body)
       expect(stats.dig('stats', 'opnsense')).to eq(
         'current_port' => 0, 'last_changed' => nil, 'last_checked' => nil, 'delta' => 'unknown', 'connected' => false
@@ -683,12 +683,12 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       expect_unobserved_opnsense_status
       expect_historical_opnsense_record
       restarted.send(:run_loop_iteration)
-      expect(@client.get('/partials/status').body).to include('apply: acknowledged')
+      expect(@client.get('/partials/status').body).to include('Saved alias reconciled')
       expect(reconfigure).not_to have_been_requested
 
       stub_request(:get, "#{original_address}/api/firewall/alias/get").to_timeout
       restarted.send(:run_loop_iteration)
-      expect(@client.get('/partials/status').body).to include('apply: acknowledged')
+      expect(@client.get('/partials/status').body).to include('Saved alias reconciled')
       expect(status_api_get('/api/health').status).to eq(200)
 
       stub_request(:get, "#{original_address}/api/firewall/alias/get_alias_uuid/#{original_alias}")
@@ -701,7 +701,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
     replacements = { opnsense_alias_name: 'replacement_alias', opnsense_interface_addr: 'https://replacement-firewall.test' }
     replacements.each do |key, value|
       it "withholds status after changing #{key} until the replacement alias is readable" do # rubocop:disable Metrics/BlockLength
-        expect(@client.get('/partials/status').body).to include('alias port: 51820', 'apply: acknowledged')
+        expect(@client.get('/partials/status').body).to include('alias port: 51820', 'Saved alias reconciled')
         expect_historical_opnsense_record
         expect_settings_redirect(save(key, value))
         expect_unobserved_opnsense_status
@@ -741,7 +741,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         now = 100
         allow(Framework::Lifecycle).to receive(:clock) { now }
         restarted.send(:run_loop_iteration)
-        expect(@client.get('/partials/status').body).to include('alias port: 56789', 'apply: pending')
+        expect(@client.get('/partials/status').body).to include('alias port: 56789', 'Alias reconciliation failed.')
         stats = JSON.parse(status_api_get('/api/stats').body)
         expect(stats.dig('stats', 'opnsense')).to include(
           'current_port' => 56_789, 'last_changed' => nil, 'connected' => true
@@ -749,7 +749,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         expect_historical_opnsense_record
         now += 45
         restarted.send(:run_loop_iteration)
-        expect(@client.get('/partials/status').body).to include('alias port: 56789', 'apply: acknowledged')
+        expect(@client.get('/partials/status').body).to include('alias port: 56789', 'Saved alias reconciled')
         expect_historical_opnsense_record
         expect(status_api_get('/api/health').status).to eq(200)
         expect(apply).to have_been_requested.twice
@@ -941,7 +941,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
       %w[/ /partials/status].each do |path|
         response = @client.get(path)
         expect(response.status).to eq(200)
-        expect(response.body.scan("class=\"#{connected ? 'green' : 'red'}-dot\"").size).to eq(3)
+        expect(response.body.scan('class="red-dot"').size).to eq(3)
         expect(response.body).not_to include('Saved synchronization settings require a restart')
       end
       health = status_api_get('/api/health')
@@ -1147,7 +1147,7 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
         page = @client.get('/partials/status')
         expect(page.status).to eq(200)
         expect(page.body).to include('Saved synchronization settings require a restart')
-        disabled = %r{<em>#{name}</em>[^\n]+</h4>\s*<blockquote>\s*disabled\s*</blockquote>}
+        disabled = %r{<em>#{name}</em>\s*<span class="gray-dot"[^>]+></span>\s*</h4>\s*<blockquote>\s*disabled}
         expect(page.body.match?(disabled)).to eq(initial)
         health = status_api_get('/api/health')
         expect(health.status).to eq(initial ? 200 : 503)
