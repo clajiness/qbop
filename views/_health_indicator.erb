@@ -1,0 +1,6 @@
+<% color, label = case readiness
+                  when 200 then ['green', ready_label]
+                  when 'skipped' then ['gray', 'Disabled']
+                  else ['red', 'Not ready']
+                  end %>
+<span class="<%= color %>-dot" role="img" aria-label="<%= h(label) %>" title="<%= h(label) %>"></span>

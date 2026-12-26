@@ -25,7 +25,7 @@ RSpec.describe CheckForNewReleases do # rubocop:disable Metrics/BlockLength
     job.instance_variable_set(:@helpers, helpers)
     job.instance_variable_set(:@github, github)
     job.instance_variable_set(:@logger, logger)
-    allow(job).to receive(:sleep)
+    allow(Framework::Lifecycle::INSTANCE).to receive(:wait_until)
 
     job.send(:run_loop_iteration)
 
@@ -51,7 +51,7 @@ RSpec.describe CheckForNewReleases do # rubocop:disable Metrics/BlockLength
     job.instance_variable_set(:@helpers, helpers)
     job.instance_variable_set(:@github, github)
     job.instance_variable_set(:@logger, logger)
-    allow(job).to receive(:sleep)
+    allow(Framework::Lifecycle::INSTANCE).to receive(:wait_until)
     allow(github).to receive(:get_most_recent_tag)
 
     job.send(:run_loop_iteration)

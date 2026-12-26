@@ -11,8 +11,8 @@ RSpec.describe Framework::OidcLogger do
       '(openid_connect) Authentication failure! invalid:key: Example::CallbackError, unsafe token-like provider detail'
     )
 
-    expect(output.string).to include('Authentication failure!', 'Example::CallbackError')
-    expect(output.string).not_to include('invalid:key', 'unsafe token-like provider detail')
+    expect(output.string).to include('Authentication failure!')
+    expect(output.string).not_to include('Example::CallbackError', 'invalid:key', 'unsafe token-like provider detail')
   end
 
   it 'passes ordinary diagnostic messages through unchanged' do
@@ -32,7 +32,7 @@ RSpec.describe Framework::OidcLogger do
       '(openid_connect) Authentication failure! invalid: Example::CallbackError, provider secret'
     end
 
-    expect(output.string).to include('Authentication failure!', 'Example::CallbackError')
+    expect(output.string).to include('Authentication failure!')
     expect(output.string).not_to include('provider secret', 'invalid:')
   end
 end

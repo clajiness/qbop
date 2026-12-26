@@ -11,9 +11,9 @@
 <br>
 
 <% if @wireguard_import_unavailable %>
-<div class="terminal-alert terminal-alert-primary" role="status"><%= Rack::Utils.escape_html(@wireguard_import_unavailable) %></div>
+<div class="terminal-alert terminal-alert-primary" role="status"><%= h(@wireguard_import_unavailable) %></div>
 <% elsif @wireguard_targets_error %>
-<div class="terminal-alert terminal-alert-error" role="alert"><%= Rack::Utils.escape_html(@wireguard_targets_error) %></div>
+<div class="terminal-alert terminal-alert-error" role="alert"><%= h(@wireguard_targets_error) %></div>
 <% elsif @wireguard_targets_not_loaded %>
 <div role="status"><a class="btn btn-default btn-ghost" href="/tools">reload tools to use the wireguard importer</a></div>
 <% else %>
@@ -23,12 +23,13 @@
     <% if request.env['rodauth'] %>
     <%= request.env.fetch('rodauth').csrf_tag('/wireguard-import') %>
     <% end %>
+    <input type="hidden" name="destination_revision" value="<%= h(@wireguard_revision) %>" />
     <div class="form-group">
       <label for="wireguardinstance">opnsense instance</label>
       <select id="wireguardinstance" name="wireguardinstance" required>
         <option value="">select instance</option>
         <% @wireguard_targets.fetch(:instances, []).each do |instance| %>
-        <option value="<%= Rack::Utils.escape_html(instance[:uuid]) %>" <%= 'selected' if @wireguard_instance_uuid == instance[:uuid] %>><%= Rack::Utils.escape_html([instance[:name], instance[:interface]].compact.join(' - ')) %></option>
+        <option value="<%= h(instance[:uuid]) %>" <%= 'selected' if @wireguard_instance_uuid == instance[:uuid] %>><%= h([instance[:name], instance[:interface]].compact.join(' - ')) %></option>
         <% end %>
       </select>
     </div>
@@ -37,7 +38,7 @@
       <select id="wireguardpeer" name="wireguardpeer" required>
         <option value="">select peer</option>
         <% @wireguard_targets.fetch(:peers, []).each do |peer| %>
-        <option value="<%= Rack::Utils.escape_html(peer[:uuid]) %>" <%= 'selected' if @wireguard_peer_uuid == peer[:uuid] %>><%= Rack::Utils.escape_html(peer[:name]) %></option>
+        <option value="<%= h(peer[:uuid]) %>" <%= 'selected' if @wireguard_peer_uuid == peer[:uuid] %>><%= h(peer[:name]) %></option>
         <% end %>
       </select>
     </div>
@@ -53,7 +54,7 @@
       <label for="wireguardrenamepeer"><input id="wireguardrenamepeer" name="wireguardrenamepeer" type="checkbox" value="true"/> rename peer to match new proton server. uses proton's server identifier to generate a name such as <code>Proton_US-IL661</code>.</label>
     </div>
     <div class="form-group">
-      <input id="wireguardresult" name="wireguardresult" type="text" value="<%= Rack::Utils.escape_html(@wireguard_result) %>" placeholder="import result" readonly/>
+      <input id="wireguardresult" name="wireguardresult" type="text" value="<%= h(@wireguard_result) %>" placeholder="import result" readonly/>
     </div>
     <div class="form-group">
       <button class="btn btn-default btn-ghost" type="submit" name="wgimportsubmit" id="wgimportsubmit">import</button>
@@ -64,7 +65,7 @@
 
 <% if @wireguard_error %>
 <br>
-<div class="terminal-alert terminal-alert-error" role="alert"><%= Rack::Utils.escape_html(@wireguard_error) %></div>
+<div class="terminal-alert terminal-alert-error" role="alert"><%= h(@wireguard_error) %></div>
 <% end %>
 <hr>
 
@@ -83,7 +84,7 @@
       <input id="privatekey" name="privatekey" type="text" placeholder="private key"/>
     </div>
     <div class="form-group">
-      <input id="publickey" name="publickey" type="text" value="<%= Rack::Utils.escape_html(@public_key) %>" readonly/>
+      <input id="publickey" name="publickey" type="text" value="<%= h(@public_key) %>" readonly/>
     </div>
     <div class="form-group">
       <button class="btn btn-default btn-ghost" type="submit" name="keysubmit" id="keysubmit">generate</button>
@@ -113,7 +114,7 @@
       </select>
     </div>
     <div class="form-group">
-      <input id="ipaddress" name="ipaddress" type="text" value="<%= Rack::Utils.escape_html(@public_ip) %>" readonly/>
+      <input id="ipaddress" name="ipaddress" type="text" value="<%= h(@public_ip) %>" readonly/>
     </div>
     <div class="form-group">
       <button class="btn btn-default btn-ghost" type="submit" name="ipsubmit" id="ipsubmit">retrieve</button>

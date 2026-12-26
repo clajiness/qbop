@@ -29,7 +29,8 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
     expect(unique_source_id_index?(db, :counters)).to eq(true)
     expect(db.schema(:counters).to_h).to include(
       pending_apply_port: include(type: :integer, allow_null: true, ruby_default: nil),
-      pending_apply_transition_ids: include(type: :string, allow_null: true, ruby_default: nil)
+      pending_apply_transition_ids: include(type: :string, allow_null: true, ruby_default: nil),
+      opnsense_inactive_pending_applies: include(type: :string, allow_null: true, ruby_default: nil)
     )
     expect(db.table_exists?(:port_transitions)).to eq(true)
     expect(db.schema(:port_transitions).to_h).to include(
@@ -84,18 +85,25 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
 
     run_migrations(db)
     expect(db[:settings].count).to eq(0)
-    original_data.each { |table, rows| expect(db[table].all).to eq(rows) }
+    expect_original_rows(db, original_data)
     db[:settings].insert(name: 'loop_freq', value: '60')
     run_migrations(db)
     expect(db[:settings].get(:value)).to eq('60')
 
     Sequel::Migrator.run(db, 'db/migrate', target: 9)
     expect(db.table_exists?(:settings)).to be(false)
-    original_data.each { |table, rows| expect(db[table].all).to eq(rows) }
+    expect_original_rows(db, original_data)
 
     run_migrations(db)
     expect(db[:settings].count).to eq(0)
-    original_data.each { |table, rows| expect(db[table].all).to eq(rows) }
+    expect_original_rows(db, original_data)
+  end
+
+  def expect_original_rows(db, original_data)
+    original_data.each do |table, rows|
+      actual = db[table].all.map { |row| row.except(:opnsense_target, :opnsense_inactive_pending_applies, :scope) }
+      expect(actual).to eq(rows)
+    end
   end
 
   it 'retains stored settings across a database restart' do
@@ -110,6 +118,26 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
       expect(db[:settings][name: 'port_source'][:value]).to eq('gluetun')
       db.disconnect
     end
+  end
+
+  it 'adds an empty session table to an existing database and cascades account removal' do
+    db = Sequel.sqlite
+    Sequel.extension :migration
+    Sequel::Migrator.run(db, 'db/migrate', target: 10)
+    account_id = db[:accounts].insert(email: 'admin@example.com')
+    db[:account_password_hashes].insert(id: account_id, password_hash: 'retained')
+    run_migrations(db)
+    sessions = db[:account_active_session_keys]
+    expect(sessions).to be_empty
+    expect(db[:account_password_hashes].get(:password_hash)).to eq('retained')
+    sessions.insert(account_id: account_id, session_id: 'synthetic')
+    expect(sessions.first.values_at(:created_at, :last_use)).to all(be_a(Time))
+    expect { sessions.insert(account_id: account_id, session_id: 'synthetic') }
+      .to raise_error(Sequel::UniqueConstraintViolation)
+    db[:accounts].where(id: account_id).delete
+    expect(sessions).to be_empty
+  ensure
+    db&.disconnect
   end
 
   it 'labels legacy history as Proton and preserves it across migration rollback and reapplication' do
@@ -164,7 +192,8 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
 
     run_migrations(db)
     expect(db[:counters][id: counter_id]).to eq(
-      counter_before.merge(pending_apply_port: nil, pending_apply_transition_ids: nil)
+      counter_before.merge(pending_apply_port: nil, pending_apply_transition_ids: nil, opnsense_target: nil,
+                           opnsense_inactive_pending_applies: nil)
     )
     db[:counters].where(id: counter_id).update(
       pending_apply_port: 23_456, pending_apply_transition_ids: JSON.generate([transition_id])
@@ -212,18 +241,38 @@ RSpec.describe 'database migrations' do # rubocop:disable Metrics/BlockLength
       token_digest: include(allow_null: false),
       token_prefix: include(allow_null: false),
       created_at: include(type: :datetime, allow_null: false),
-      last_used_at: include(type: :datetime, allow_null: true)
+      last_used_at: include(type: :datetime, allow_null: true),
+      scope: include(allow_null: false, ruby_default: 'read')
     )
     expect(unique_index?(db, :api_keys, [:token_digest])).to eq(true)
 
     attributes = {
       name: 'automation', token_digest: 'digest', token_prefix: 'qbop_12345678', created_at: Time.now
     }
-    db[:api_keys].insert(attributes)
+    id = db[:api_keys].insert(attributes)
 
+    expect(db[:api_keys].where(id: id).get(:scope)).to eq('read')
+    expect { db[:api_keys].where(id: id).update(scope: 'invalid') }.to raise_error(Sequel::CheckConstraintViolation)
+    expect { db[:api_keys].where(id: id).update(scope: nil) }.to raise_error(Sequel::NotNullConstraintViolation)
     expect { db[:api_keys].insert(attributes.merge(name: 'other')) }
       .to raise_error(Sequel::UniqueConstraintViolation)
     expect(db[:accounts].count).to eq(0)
+  end
+
+  it 'rolls back the scope schema change when the legacy key backfill fails' do
+    db = Sequel.sqlite
+    Sequel.extension :migration
+    Sequel::Migrator.run(db, 'db/migrate', target: 13)
+    keys = instance_double(Sequel::Dataset)
+    allow(db).to receive(:[]).and_call_original
+    allow(db).to receive(:[]).with(:api_keys).and_return(keys)
+    allow(keys).to receive(:update).with(scope: 'both').and_raise(Sequel::DatabaseError, 'synthetic write failure')
+
+    expect { run_migrations(db) }.to raise_error(Sequel::DatabaseError, 'synthetic write failure')
+    expect(db.schema(:api_keys, reload: true).to_h).not_to have_key(:scope)
+    expect(db[:schema_info].get(:version)).to eq(13)
+  ensure
+    db&.disconnect
   end
 
   it 'creates the minimal Rodauth schema with unique login and singleton indexes' do

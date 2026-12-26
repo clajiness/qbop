@@ -1,17 +1,28 @@
+require 'mustermann'
 require_relative 'oidc_authentication'
+require_relative 'event_stream'
 
 module Framework
   # Rejects browser-authentication routes that are disabled for this process.
   class AuthenticationRoutes
     LOCAL_SESSION_METHODS = %w[password create_account].freeze
+    EVENTS_PATH = Mustermann.new('/events')
+    PASSIVE_PATH = Mustermann.new('/events', '/partials/status', '/partials/history', '/partials/logs')
+    ASSET_PREFIXES = %w[/css/ /js/ /images/].freeze
+    MANUAL_LOGIN = '/login?manual=1'.freeze
 
     def initialize(config)
       @config = config
     end
 
     def guard!(request, authentication)
-      guard_session_method!(request, authentication)
-      path = request.path
+      path = request.path_info
+      if public_asset_path?(path)
+        skip_cookie(request)
+        return
+      end
+
+      guard_session!(request, authentication)
       guard_setup!(request, path)
       guard_account!(request, path)
       guard_local_login!(request, path)
@@ -20,13 +31,52 @@ module Framework
 
     private
 
-    def guard_session_method!(request, authentication)
+    def guard_session!(request, authentication)
+      passive = passive_request?(request)
+      skip_cookie(request) if passive
       return unless @config.web_auth_enabled?
-      return unless authentication.logged_in?
-      return if valid_session_method?(authentication)
 
-      authentication.clear_session
-      request.redirect('/login')
+      if authentication.logged_in?
+        guard_signed_in!(request, authentication, passive)
+      elsif passive && !DB[:accounts].empty?
+        require_login!(request)
+      end
+    end
+
+    def guard_signed_in!(request, authentication, passive)
+      check = authentication.qbop_session_check if valid_session_method?(authentication)
+      if check&.call
+        request.env['qbop.session_check'] = check
+        request.env['qbop.record_activity'] = !passive && interactive_request?(request)
+        return
+      end
+
+      authentication.clear_session unless passive
+      require_login!(request)
+    end
+
+    def interactive_request?(request)
+      mode = request.env['HTTP_SEC_FETCH_MODE']
+      !request.head? && request.env['HTTP_HX_REQUEST'] != 'true' && (!mode || mode == 'navigate')
+    end
+
+    def passive_request?(request) = PASSIVE_PATH === request.path_info && (request.get? || request.head?)
+
+    def public_asset_path?(path)
+      # Only canonical asset paths bypass auth. Sinatra can normalize other paths downstream.
+      path.start_with?(*ASSET_PREFIXES) && path.match?(%r{\A/[a-z0-9_./-]+\z}i) && !path.include?('..')
+    end
+
+    def skip_cookie(request) = request.env['rack.session.options']&.[]=(:skip, true)
+
+    def require_login!(request)
+      if EVENTS_PATH === request.path_info && request.get? &&
+         request.env['HTTP_ACCEPT'].to_s.include?('text/event-stream')
+        headers = { 'content-type' => 'text/event-stream', 'x-accel-buffering' => 'no', 'cache-control' => 'no-cache' }
+        request.halt [200, headers, [EventStream::SESSION_ENDED]]
+      end
+
+      request.redirect(@config.oidc_auto_redirect_active? ? MANUAL_LOGIN : '/login')
     end
 
     def valid_session_method?(authentication)

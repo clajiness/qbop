@@ -94,13 +94,14 @@ RSpec.describe 'Safe settings metadata and presentation' do # rubocop:disable Me
     expect(settings.value(:loop_freq)).to eq(45)
   end
 
-  it 'presents precisely the 25 registry settings in the expected groups without importing defaults' do
+  it 'presents precisely the 27 registry settings in the expected groups without importing defaults' do
     sections = presentation.sections
     entries = sections.values.flatten
 
-    expect(sections.keys).to eq(%w[Application ProtonVPN Gluetun OPNsense qBittorrent Logging])
+    groups = ['Application', 'Browser sessions', 'ProtonVPN', 'Gluetun', 'OPNsense', 'qBittorrent', 'Logging']
+    expect(sections.keys).to eq(groups)
     expect(entries.map(&:key)).to match_array(Service::Settings.keys)
-    expect(entries.size).to eq(25)
+    expect(entries.size).to eq(27)
     expect(entries.count(&:secret?)).to eq(8)
     expect(entries).to all(have_attributes(description: a_string_matching(/\S/)))
     expect(presentation.find('opn_proton_alias_name')).to be_nil
@@ -211,7 +212,7 @@ RSpec.describe 'Safe settings metadata and presentation' do # rubocop:disable Me
   it 'requires restart for job/client/logger settings and permits dynamic browser settings without restart' do
     entries = presentation.sections.values.flatten
     expect(entries.reject(&:restart_required?).map(&:key)).to match_array(%i[ui_mode log_lines log_reverse])
-    expect(entries.select(&:restart_required?).size).to eq(22)
+    expect(entries.select(&:restart_required?).size).to eq(24)
     expect(presentation.find('log_to_stdout').restart_required?).to be(true)
   end
 

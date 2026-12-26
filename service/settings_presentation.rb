@@ -1,16 +1,24 @@
 require 'forwardable'
 require_relative 'settings'
-require_relative 'helpers'
 
 module Service
   # Descriptions and controls for the browser editor; resolution and validation remain in Settings.
   class SettingsPresentation
+    TLS_VERIFICATION_DESCRIPTION = 'Verify the HTTPS certificate and hostname (on by default). ' \
+                                   'Disabling it lets attackers mimic the server and intercept credentials.'.freeze
+
     GROUPS = {
       'Application' => {
         ui_mode: 'Color theme for the browser interface',
         loop_freq: 'Seconds between forwarded-port checks',
         required_attempts: 'Consecutive mismatches before qbop updates a downstream integration',
         port_source: 'Selects where qbop obtains the forwarded port'
+      },
+      'Browser sessions' => {
+        web_session_idle_seconds: 'Seconds of inactivity before sign-in is required. Live updates do not count. ' \
+                                  'The default is 1800. Set to 0 to disable the idle limit.',
+        web_session_max_age_seconds: 'Seconds after sign-in before the session ends, even during activity. ' \
+                                     'The default is 43200. Set to 0 to disable the maximum age.'
       },
       'ProtonVPN' => {
         proton_gateway: 'VPN gateway used for ProtonVPN NAT-PMP port requests'
@@ -20,23 +28,23 @@ module Service
         gluetun_api_key: 'Control API key that takes precedence over Basic authentication',
         gluetun_user: 'Basic authentication username, used when no API key is configured',
         gluetun_pass: 'Basic authentication password. Configure both username and password.',
-        gluetun_ssl_verify: 'Verify the Gluetun control API TLS certificate.'
+        gluetun_ssl_verify: TLS_VERIFICATION_DESCRIPTION
       },
       'OPNsense' => {
         opnsense_skip: 'Skip OPNsense port synchronization and WireGuard import.',
-        opnsense_interface_addr: 'Root HTTP(S) URL for the OPNsense API, without a path prefix',
+        opnsense_interface_addr: 'Base URL for the OPNsense API. Reverse-proxy path prefixes are supported.',
         opnsense_api_key: 'OPNsense API key',
         opnsense_api_secret: 'OPNsense API secret',
         opnsense_alias_name: 'OPNsense firewall alias synchronized with the forwarded port',
-        opnsense_ssl_verify: 'Verify the OPNsense API TLS certificate.'
+        opnsense_ssl_verify: TLS_VERIFICATION_DESCRIPTION
       },
       'qBittorrent' => {
         qbit_skip: 'Skip qBittorrent port synchronization.',
-        qbit_addr: 'Root HTTP(S) URL for the qBittorrent Web API, without a path prefix',
+        qbit_addr: 'Base URL for the qBittorrent Web API. Reverse-proxy path prefixes are supported.',
         qbit_api_key: 'Bearer API key that takes precedence over username/password login',
         qbit_user: 'Login username, used when no API key is configured',
         qbit_pass: 'Login password, used when no API key is configured',
-        qbit_ssl_verify: 'Verify the qBittorrent Web API TLS certificate.'
+        qbit_ssl_verify: TLS_VERIFICATION_DESCRIPTION
       },
       'Logging' => {
         log_lines: 'Default number of lines shown in the log viewer',
@@ -45,15 +53,21 @@ module Service
       }
     }.transform_values(&:freeze).freeze
     DYNAMIC_KEYS = %i[ui_mode log_lines log_reverse].freeze
-    private_constant :GROUPS, :DYNAMIC_KEYS
+    private_constant :TLS_VERIFICATION_DESCRIPTION, :GROUPS, :DYNAMIC_KEYS
 
     Entry = Data.define(:metadata, :description, :restart_required) do
       extend Forwardable
       def_delegators :metadata, :key, :label, :value, :source, :environment_name, :environment_override?,
-                     :secret?, :database_value_present?, :default?, :unset?, :default_value,
+                     :secret?, :redacted_url?, :database_value_present?, :default?, :unset?, :default_value,
                      :choices, :minimum, :maximum
 
       def restart_required? = restart_required
+
+      def session_limit? = Settings::SESSION_LIMIT_KEYS.include?(key)
+
+      def tls_verification_disabled?
+        IntegrationDestinations::TLS_KEYS.value?(key) && value == false
+      end
 
       def invalid_port_source?
         key == :port_source && !choices.include?(input_value)
@@ -69,17 +83,12 @@ module Service
       end
 
       def input_value
-        return if secret?
+        return if secret? || redacted_url?
 
         metadata.input_type == :boolean ? (value.to_s.downcase == 'true').to_s : display_value
       end
 
-      def display_value
-        return '' if secret? || value.nil?
-        return value.to_s unless metadata.input_type == :url && !value.to_s.strip.empty?
-
-        Helpers.new.redact_url_credentials(value)
-      end
+      def display_value = secret? ? '' : value.to_s
 
       def source_label
         return 'Environment' if environment_override?

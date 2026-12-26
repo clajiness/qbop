@@ -56,9 +56,41 @@ RSpec.describe Framework::EventStream do # rubocop:disable Metrics/BlockLength
     expect(frames.last).to eq(": heartbeat\n\n")
   end
 
+  [%i[logs_changed], []].each do |ready|
+    it "ends before yielding #{ready.empty? ? 'a heartbeat' : 'queued protected events'} if the session ends" do
+      active = true
+      allow(subscriber).to receive(:take).and_call_original
+      allow(subscriber).to receive(:take).with(timeout: 15) { ready }
+      expect(events).to receive(:unsubscribe).with(subscriber).and_call_original
+      stream = described_class.new(subscriber, events: events, session_check: -> { active })
+      frames = []
+      stream.each do |frame|
+        frames << frame
+        active = false
+      end
+
+      expect(frames).to eq(["retry: 3000\nevent: refresh\ndata: \n\n", described_class::SESSION_ENDED])
+      expect(subscriber.take(timeout: 0)).to be_nil
+    end
+  end
+
+  it 'sends only the terminal event if revocation precedes the first frame' do
+    stream = described_class.new(subscriber, events: events, session_check: -> { false })
+    expect { |gather| stream.each(&gather) }.to yield_with_args(described_class::SESSION_ENDED)
+    expect(subscriber.take(timeout: 0)).to be_nil
+  end
+
+  it 'ends without a terminal auth event on a temporary database error' do
+    check = -> { raise Sequel::DatabaseError, 'database busy' }
+    stream = described_class.new(subscriber, events: events, session_check: check)
+    expect { |gather| stream.each(&gather) }.not_to yield_control
+    expect(subscriber.take(timeout: 0)).to be_nil
+  end
+
   it 'releases the subscription when a socket write fails' do
     stream = described_class.new(subscriber, events: events)
     events.publish(:status_changed)
+    expect(events).to receive(:unsubscribe).with(subscriber).and_call_original
 
     write = ->(frame) { raise IOError, 'disconnected' if frame.include?('status_changed') }
     expect { stream.each(&write) }.to raise_error(IOError)

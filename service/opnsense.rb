@@ -1,3 +1,5 @@
+require_relative 'integration_http'
+
 module Service
   # The Opnsense class provides methods to interact with the OPNsense firewall API.
   class Opnsense # rubocop:disable Metrics/ClassLength
@@ -5,45 +7,73 @@ module Service
     WIREGUARD_API_TIMEOUT = 30
     WIREGUARD_RECONFIGURE_TIMEOUT = 300
     OPN_UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
+    ALIAS_NAME = /\A(?:[a-z]|(?:[a-z][a-z0-9_]|_[a-z0-9])[a-z0-9_]{0,29})\z/i
 
-    class WireguardImportError < StandardError; end
-    class AliasUpdateError < StandardError; end
+    class WireguardImportError < IntegrationError; end
+
+    class MissingConfiguration < WireguardImportError
+      include IntegrationError::InvalidConfiguration
+    end
+
+    class AliasUpdateError < IntegrationError; end
 
     def initialize(config)
-      @config = config
+      @config = config.slice(:opnsense_interface_addr, :opnsense_api_key, :opnsense_api_secret, :opnsense_alias_name)
+                      .transform_values { |value| value.dup.freeze }.freeze
+      validate_wireguard_config if @config[:opnsense_interface_addr].to_s.empty?
       @conn = faraday_conn(config)
+    rescue WireguardImportError, IntegrationError::InvalidConfiguration
+      raise
+    rescue StandardError => e
+      raise IntegrationError.safe("opnsense configuration failed: #{IntegrationError.describe(e)}"), cause: nil
     end
 
     def get_alias_uuid
-      response = @conn.get do |req|
-        req.url "/api/firewall/alias/get_alias_uuid/#{@config[:opnsense_alias_name]}"
+      name = @config[:opnsense_alias_name]
+      unless name.is_a?(String) && name.ascii_only? && ALIAS_NAME.match?(name)
+        raise IntegrationError.safe('OPN_ALIAS_NAME must be a valid OPNsense alias name')
       end
 
-      JSON.parse(response.body)['uuid']
+      response = @conn.get do |req|
+        req.url "api/firewall/alias/get_alias_uuid/#{name}"
+      end
+
+      uuid = IntegrationError.json_object(response, 'opnsense alias UUID lookup')['uuid']
+      validate_alias_uuid!(uuid, IntegrationError)
+      uuid
     end
 
-    def get_alias_value(uuid)
+    def get_alias_value(uuid, exact_port: false)
+      validate_alias_uuid!(uuid, IntegrationError)
       response = @conn.get do |req|
-        req.url '/api/firewall/alias/get'
+        req.url 'api/firewall/alias/get'
       end
 
-      alias_content = JSON.parse(response.body).dig('alias', 'aliases', 'alias', uuid, 'content')
+      result = IntegrationError.json_object(response, 'opnsense alias read')
+      path = ['alias', 'aliases', 'alias', uuid, 'content']
+      alias_content = path.reduce(result) { |node, key| node[key] if node.is_a?(Hash) }
+      return exact_alias_port(alias_content) if exact_port
+
       alias_content.values[0]['value'].to_i
     end
 
     def set_alias_value(forwarded_port, uuid)
+      validate_alias_uuid!(uuid, AliasUpdateError)
       response = @conn.post do |req|
-        req.url "/api/firewall/alias/set_item/#{uuid}"
+        req.url "api/firewall/alias/set_item/#{uuid}"
         req.headers['Content-Type'] = 'application/json'
         req.body = { 'alias': { 'content': forwarded_port } }.to_json
       end
 
-      validate_alias_update_response(response)
+      result = AliasUpdateError.json_object(response, 'opnsense alias update')
+      return response if result['result'] == 'saved'
+
+      raise AliasUpdateError.safe('opnsense rejected the alias update')
     end
 
     def apply_changes
       @conn.post do |req|
-        req.url '/api/firewall/alias/reconfigure'
+        req.url 'api/firewall/alias/reconfigure'
       end
     end
 
@@ -57,7 +87,8 @@ module Service
     rescue WireguardImportError
       raise
     rescue StandardError => e
-      raise WireguardImportError, "could not load opnsense wireguard targets: #{e.message}"
+      message = "could not load opnsense wireguard targets: #{IntegrationError.describe(e)}"
+      raise WireguardImportError.safe(message), cause: nil
     end
 
     def validate_wireguard_config
@@ -69,7 +100,7 @@ module Service
       missing = settings.filter_map { |name, value| name if value.to_s.strip.empty? }
       return if missing.empty?
 
-      raise WireguardImportError, "missing opnsense configuration: #{missing.join(', ')}"
+      raise MissingConfiguration.safe("missing opnsense configuration: #{missing.join(', ')}")
     end
 
     def wireguard_instance(uuid)
@@ -81,74 +112,63 @@ module Service
     end
 
     def save_wireguard_instance(uuid, payload)
+      action = 'update the wireguard instance'
       response = request_json(
-        :post, "/api/wireguard/server/set_server/#{uuid}", payload: { 'server' => payload }
+        :post, "api/wireguard/server/set_server/#{uuid}", action:, payload: { 'server' => payload }
       )
-      expect_result(response, 'saved', 'update the wireguard instance')
+      expect_result(response, 'saved', action)
     end
 
     def save_wireguard_peer(uuid, payload)
+      action = 'update the wireguard peer'
       response = request_json(
-        :post, "/api/wireguard/client/set_client/#{uuid}", payload: { 'client' => payload }
+        :post, "api/wireguard/client/set_client/#{uuid}", action:, payload: { 'client' => payload }
       )
-      expect_result(response, 'saved', 'update the wireguard peer')
+      expect_result(response, 'saved', action)
     end
 
     def reconfigure_wireguard
+      action = 'apply the wireguard configuration'
       response = request_json(
         :post,
-        '/api/wireguard/service/reconfigure',
-        timeout: WIREGUARD_RECONFIGURE_TIMEOUT
+        'api/wireguard/service/reconfigure',
+        action:, timeout: WIREGUARD_RECONFIGURE_TIMEOUT
       )
-      expect_result(response, 'ok', 'apply the wireguard configuration')
+      expect_result(response, 'ok', action)
     end
 
     def wireguard_runtime
       response = request_json(
-        :get, '/api/wireguard/service/show', query: { 'rowCount' => '-1' }
+        :get, 'api/wireguard/service/show', action: 'read wireguard runtime', query: { 'rowCount' => '-1' }
       )
       records = response['rows']
       return records if records.is_a?(Array)
 
-      raise WireguardImportError, 'opnsense did not return wireguard runtime records'
+      raise WireguardImportError.safe('opnsense did not return wireguard runtime records')
     end
 
     private
 
-    def validate_alias_update_response(response)
-      validate_alias_update_status(response)
-      result = parse_alias_update_response(response.body)
-      return response if result.is_a?(Hash) && result['result'] == 'saved'
+    def exact_alias_port(content)
+      entry = content.values.first if content.is_a?(Hash) && content.size == 1
+      value = entry['value'] if entry.is_a?(Hash)
+      port = value.to_i if value.to_s.match?(/\A[0-9]{1,5}\z/)
+      return port if port&.between?(1, 65_535)
 
-      detail = alias_update_failure_detail(result)
-      raise AliasUpdateError, "opnsense rejected the alias update#{": #{detail}" unless detail.empty?}"
+      raise IntegrationError.safe('OPNsense alias read did not return exactly one valid port')
     end
 
-    def validate_alias_update_status(response)
-      return if response.status.to_i.between?(200, 299)
+    def validate_alias_uuid!(uuid, error_class)
+      return if uuid.is_a?(String) && uuid.ascii_only? && OPN_UUID.match?(uuid)
 
-      raise AliasUpdateError, "opnsense returned HTTP #{response.status} while updating the alias"
-    end
-
-    def parse_alias_update_response(body)
-      result = JSON.parse(body)
-      return result if result.is_a?(Hash)
-
-      raise AliasUpdateError, 'opnsense returned an unexpected response while updating the alias'
-    rescue JSON::ParserError
-      raise AliasUpdateError, 'opnsense returned an invalid response while updating the alias'
-    end
-
-    def alias_update_failure_detail(result)
-      validations = result.fetch('validations', {})
-      detail = validations.map { |field, message| "#{field}: #{Array(message).join(', ')}" }.join('; ')
-      detail.empty? ? result['result'].to_s : detail
+      raise error_class.safe('opnsense alias UUID is missing or invalid')
     end
 
     def wireguard_target_records(type)
       endpoint = type == 'server' ? 'search_server' : 'search_client'
       response = request_json(
-        :get, "/api/wireguard/#{type}/#{endpoint}", query: { 'rowCount' => '-1' }
+        :get, "api/wireguard/#{type}/#{endpoint}",
+        action: "list wireguard #{type} targets", query: { 'rowCount' => '-1' }
       )
       records = response.fetch('rows', []).filter_map { |row| wireguard_target_record(type, row) }
       records.sort_by { |record| record[:name].downcase }
@@ -164,15 +184,22 @@ module Service
 
     def get_wireguard_record(type, uuid)
       endpoint = type == 'server' ? 'get_server' : 'get_client'
-      response = request_json(:get, "/api/wireguard/#{type}/#{endpoint}/#{uuid}")
+      subject = type == 'server' ? 'instance' : 'peer'
+      response = request_json(:get, "api/wireguard/#{type}/#{endpoint}/#{uuid}", action: "read wireguard #{subject}")
       response.fetch(type) do
-        subject = type == 'server' ? 'instance' : 'peer'
-        raise WireguardImportError, "opnsense did not return the existing #{subject}"
+        raise WireguardImportError.safe("opnsense did not return the existing #{subject}")
       end
     end
 
-    def request_json(method, path, payload: nil, query: nil, timeout: WIREGUARD_API_TIMEOUT) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
-      response = @conn.public_send(method) do |req|
+    def request_json(method, path, action:, **options)
+      response = wireguard_request(method, path, **options)
+      WireguardImportError.json_object(response, "opnsense request to #{action}")
+    rescue Faraday::Error, Timeout::Error, SocketError => e
+      raise WireguardImportError.safe("opnsense could not #{action}: #{IntegrationError.describe(e)}"), cause: nil
+    end
+
+    def wireguard_request(method, path, payload: nil, query: nil, timeout: WIREGUARD_API_TIMEOUT)
+      @conn.public_send(method) do |req|
         req.url path
         req.params.update(query) if query
         req.options.timeout = timeout
@@ -181,30 +208,21 @@ module Service
           req.body = payload.to_json
         end
       end
-      unless response.status.to_i.between?(200, 299)
-        raise WireguardImportError, "opnsense returned HTTP #{response.status} for #{path}"
-      end
-
-      JSON.parse(response.body)
-    rescue JSON::ParserError
-      raise WireguardImportError, "opnsense returned an invalid response for #{path}"
     end
 
     def expect_result(response, expected, action)
       return if response['result'] == expected
 
-      validations = response.fetch('validations', {}).map { |field, message| "#{field}: #{Array(message).join(', ')}" }
-      detail = validations.empty? ? response['result'].to_s : validations.join('; ')
-      raise WireguardImportError, "opnsense could not #{action}#{detail.empty? ? '' : ": #{detail}"}"
+      raise WireguardImportError.safe("opnsense could not #{action}")
     end
 
     def faraday_conn(config)
-      Faraday.new(
-        url: config[:opnsense_interface_addr],
-        ssl: { verify: config[:opnsense_ssl_verify] },
-        request: REQUEST_TIMEOUT
+      IntegrationHttp.connection(
+        @config[:opnsense_interface_addr],
+        setting: 'OPN_INTERFACE_ADDR', verify: config[:opnsense_ssl_verify], timeout: REQUEST_TIMEOUT
       ) do |faraday|
-        faraday.request :authorization, :basic, config[:opnsense_api_key], config[:opnsense_api_secret]
+        key, secret = @config.values_at(:opnsense_api_key, :opnsense_api_secret)
+        faraday.headers['Authorization'] = Faraday::Utils.basic_header_from(key, secret)
       end
     end
   end

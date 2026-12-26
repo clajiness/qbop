@@ -3,6 +3,14 @@ services:
     image: ghcr.io/clajiness/qbop:latest
     container_name: qbop
     restart: unless-stopped
+    stop_grace_period: 16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777
     ports:
       - "4567:4567"
     volumes:

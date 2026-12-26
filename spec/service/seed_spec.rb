@@ -64,13 +64,14 @@ RSpec.describe Service::Seed do # rubocop:disable Metrics/BlockLength
   end
 
   ['', 'invalid'].each do |input|
-    it "fails startup for ENV source #{input.inspect} even with a valid stored Gluetun source" do
+    it "leaves the source unselected for ENV source #{input.inspect} even with a valid stored Gluetun source" do
       Setting.create(name: 'port_source', value: 'gluetun')
       ENV['PORT_SOURCE'] = input
 
-      expect { described_class.new }
-        .to raise_error(Service::PortSource::ConfigurationError, 'PORT_SOURCE must be proton or gluetun')
-      expect(Source.count).to eq(0)
+      described_class.new
+
+      expect(Source.order(:name).map(&:name)).to eq(%w[opnsense qbit])
+      expect(Service::SynchronizationConfiguration.current(Service::Settings.new).port_source).to be_nil
     end
   end
 
@@ -99,12 +100,5 @@ RSpec.describe Service::Seed do # rubocop:disable Metrics/BlockLength
     expect(Source[name: 'gluetun'].get_current_port).to eq(0)
     expect(Stat.count).to eq(4)
     expect(Counter.count).to eq(4)
-  end
-
-  it 'fails startup clearly on an invalid source selection' do
-    ENV['PORT_SOURCE'] = 'invalid'
-
-    expect { described_class.new }.to raise_error(Service::PortSource::ConfigurationError)
-    expect(Source.count).to eq(0)
   end
 end

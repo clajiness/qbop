@@ -8,20 +8,25 @@
   --code-bg-color: #e8eff2;
 }
 
-.red-dot {
+.red-dot,
+.green-dot,
+.gray-dot {
   height: 10px;
   width: 10px;
-  background-color: #ff0000;
   border-radius: 50%;
   display: inline-block;
 }
 
+.red-dot {
+  background-color: #d00000;
+}
+
 .green-dot {
-  height: 10px;
-  width: 10px;
-  background-color: #00ff00;
-  border-radius: 50%;
-  display: inline-block;
+  background-color: #008000;
+}
+
+.gray-dot {
+  background-color: #727578;
 }
 
 .nav-logout-form {
@@ -58,6 +63,11 @@
 
 .api-key-table {
   min-width: 48rem;
+}
+
+.api-endpoint {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .api-endpoint pre {

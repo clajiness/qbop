@@ -3,48 +3,86 @@
 <hr>
 
 <h4><em>settings</em></h4>
-<p>Settings configured through environment variables (such as Docker Compose) take priority and cannot be changed here. Otherwise, qbop uses your saved settings or the built-in defaults. Use <strong>Clear</strong> to remove a saved value.</p>
-<p>Settings marked <strong>Restart required</strong> take effect after restarting qbop. Theme and log viewer preferences apply without a restart.</p>
+<p>Environment variables take priority over saved values and defaults. Use <strong>Clear qbop override</strong> to remove a saved value.</p>
+<p>Restart qbop to apply settings marked <strong>Restart required</strong>.</p>
 
 <% if @settings_notice %>
-<div class="terminal-alert terminal-alert-primary" role="status"><%= Rack::Utils.escape_html(@settings_notice) %></div>
+<div class="terminal-alert terminal-alert-primary" role="status"><%= h(@settings_notice) %></div>
 <% end %>
 <% if @settings_error %>
-<div class="terminal-alert terminal-alert-error" role="alert"><%= Rack::Utils.escape_html(@settings_error) %></div>
+<div class="terminal-alert terminal-alert-error" role="alert"><%= h(@settings_error) %></div>
+<% end %>
+
+<% entries = @settings_sections.values.flatten %>
+<% running_unverified = entries.select { |entry| @running_tls_verification[entry.key] == false } %>
+<% disabled_tls = entries.select(&:tls_verification_disabled?) - running_unverified %>
+<% if disabled_tls.any? %>
+<p class="terminal-alert terminal-alert-error" role="alert">HTTPS certificate verification is configured off for <%= h(disabled_tls.map(&:label).join(', ')) %>. Attackers can impersonate these servers and intercept credentials.</p>
+<% end %>
+<% if running_unverified.any? %>
+<p class="terminal-alert terminal-alert-error" role="alert">The running worker uses unverified HTTPS for <%= h(running_unverified.map(&:label).join(', ')) %>. Attackers can impersonate these servers and intercept credentials.</p>
+<% end %>
+<% pending_verification = running_unverified.select { |entry| entry.value == true } %>
+<% if pending_verification.any? %>
+<p class="terminal-alert terminal-alert-error" role="alert">Restart qbop to enable HTTPS certificate verification for <%= h(pending_verification.map(&:label).join(', ')) %>.</p>
+<% end %>
+<% disabled_limits = entries.select { |entry| entry.session_limit? && entry.value.zero? } %>
+<% if disabled_limits.size == 2 %>
+<p class="terminal-alert terminal-alert-error" role="alert">Both browser session limits are configured off. Browser sessions have no automatic expiration after these settings take effect.</p>
+<% elsif disabled_limits.any? %>
+<p class="terminal-alert terminal-alert-error" role="alert"><%= h(disabled_limits.first.label) %> is configured off.</p>
 <% end %>
 
 <% @settings_sections.each do |section, entries| %>
 <details class="settings-section">
-  <summary class="settings-section-summary">
-    <span><%= Rack::Utils.escape_html(section) %></span>
-    <span class="settings-section-count">(<%= entries.size %>)</span>
-  </summary>
+  <summary class="settings-section-summary"><%= h(section) %></summary>
+  <% if section == 'Browser sessions' %>
+  <p>When both limits are enabled, the idle limit must be at most the maximum age.</p>
+  <% end %>
   <% entries.each do |entry| %>
   <fieldset class="setting-card form-group" id="setting-card-<%= entry.key %>">
-    <legend><%= Rack::Utils.escape_html(entry.label) %></legend>
+    <legend><%= h(entry.label) %></legend>
     <p class="setting-meta">
       <% if entry.environment_override? %>
-      <strong>Managed by environment: <%= Rack::Utils.escape_html(entry.environment_name) %></strong>
+      <strong>Managed by environment: <%= h(entry.environment_name) %></strong>
       <% else %>
-      <strong><%= Rack::Utils.escape_html(entry.source_label) %></strong>
+      <strong><%= h(entry.source_label) %></strong>
       <% end %>
       <% if entry.restart_required? %><span class="setting-restart"><span aria-hidden="true"> · </span>Restart required</span><% end %>
     </p>
-    <p class="setting-description" id="setting-help-<%= entry.key %>"><%= Rack::Utils.escape_html(entry.description) %></p>
+    <p class="setting-description" id="setting-help-<%= entry.key %>"><%= h(entry.description) %></p>
+    <% if Service::IntegrationDestinations::TLS_KEYS.value?(entry.key) %>
+    <% running_verification = @running_tls_verification[entry.key] %>
+    <% if running_verification.nil? %>
+    <p class="setting-note">Running verification: unavailable.</p>
+    <% elsif running_verification != entry.value %>
+    <p class="setting-note">Configured verification: <strong><%= entry.value ? 'enabled' : 'disabled' %></strong>. Running verification: <strong><%= running_verification ? 'enabled' : 'disabled' %></strong>.</p>
+    <% end %>
+    <% end %>
     <% if entry.environment_override? && entry.database_value_present? %>
-    <p class="setting-note">A qbop override is also stored but is currently inactive.</p>
+    <p class="setting-note">Saved override is inactive.</p>
     <% end %>
     <% if entry.invalid_port_source? %>
     <p class="terminal-alert terminal-alert-error">PORT_SOURCE must be proton or gluetun. Update the environment if it manages this setting.</p>
     <% end %>
-    <% if entry.environment_override? && !entry.secret? && !entry.unset? %>
-    <p class="setting-note">Current value: <code class="setting-current-value"><%= Rack::Utils.escape_html(entry.display_value) %></code></p>
+    <% if entry.redacted_url? || (entry.environment_override? && !entry.secret? && !entry.unset?) %>
+    <p class="setting-note">Current value: <code class="setting-current-value"><%= h(entry.display_value) %></code></p>
     <% end %>
 
+    <% if entry.redacted_url? && !entry.environment_override? %>
+    <p class="setting-note">Leave the replacement blank to keep the current URL.</p>
+    <% end %>
     <form action="/settings/<%= entry.key %>" method="post" class="setting-form form-group" autocomplete="off">
       <%= request.env.fetch('rodauth').csrf_tag("/settings/#{entry.key}") %>
+      <% if (revision = @integration_revisions[Service::IntegrationDestinations.address_key(entry.key)]) %>
+      <input type="hidden" name="destination_revision" value="<%= h(revision) %>" />
+      <% end %>
       <div class="setting-editor">
-        <label for="setting-<%= entry.key %>"<%= ' class="setting-label-hidden"' unless entry.secret? %>><%= Rack::Utils.escape_html(entry.secret? ? (entry.source == :database ? 'Replacement credential' : 'New credential') : entry.label) %></label>
+        <% if entry.redacted_url? %>
+        <label for="setting-<%= entry.key %>">Replacement URL</label>
+        <% else %>
+        <label for="setting-<%= entry.key %>"<%= ' class="setting-label-hidden"' unless entry.secret? %>><%= h(entry.secret? ? (entry.source == :database ? 'Replacement credential' : 'New credential') : entry.label) %></label>
+        <% end %>
         <%= erb :_setting_input, locals: { entry: entry }, layout: false %>
       </div>
       <button class="btn btn-default btn-ghost" type="submit"<%= ' disabled' if entry.environment_override? %>>Save</button>
@@ -52,10 +90,16 @@
     <% if entry.database_value_present? %>
     <form action="/settings/<%= entry.key %>/delete" method="post" class="setting-clear-form form-group">
       <%= request.env.fetch('rodauth').csrf_tag("/settings/#{entry.key}/delete") %>
+      <% if revision %>
+      <input type="hidden" name="destination_revision" value="<%= h(revision) %>" />
+      <% end %>
       <button class="btn btn-default btn-ghost" type="submit">Clear qbop override</button>
     </form>
     <% end %>
   </fieldset>
+  <% end %>
+  <% if (address = entries.find { |entry| Service::IntegrationDestinations::CREDENTIALS.key?(entry.key) }) %>
+    <%= erb :_integration_migration, locals: { address: address, entries: entries }, layout: false %>
   <% end %>
 </details>
 <% end %>

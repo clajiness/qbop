@@ -7,7 +7,7 @@
     <legend>log controls</legend>
     <div class="form-group">
       <label for="lines">lines</label>
-      <input id="lines" name="lines" type="number" inputmode="numeric" pattern="[0-9]*" min="1" max="5000" value="<%= @log_lines %>">
+      <input id="lines" name="lines" type="number" inputmode="numeric" pattern="[0-9]*" min="1" max="5000" value="<%= h(@log_lines) %>">
     </div>
 
     <div class="form-group">
@@ -26,9 +26,9 @@
 <hr>
 
 <%# Debounce until 500ms after the last log event; keep reconnect refreshes independent. %>
-<div hidden hx-get="/partials/logs?lines=<%= @log_lines %>&amp;direction=<%= @log_direction %>"
+<div hidden hx-get="/partials/logs?lines=<%= h(@log_lines) %>&amp;direction=<%= h(@log_direction) %>"
     hx-trigger="sse:logs_changed delay:500ms" hx-target="#logs" hx-swap="innerHTML" hx-sync="#logs:queue last"></div>
-<div id="logs" hx-get="/partials/logs?lines=<%= @log_lines %>&amp;direction=<%= @log_direction %>"
+<div id="logs" hx-get="/partials/logs?lines=<%= h(@log_lines) %>&amp;direction=<%= h(@log_direction) %>"
     hx-trigger="sse:refresh" hx-swap="innerHTML" hx-sync="this:queue last">
   <%= erb :_logs, layout: false %>
 </div>

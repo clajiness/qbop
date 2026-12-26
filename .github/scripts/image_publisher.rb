@@ -13,6 +13,10 @@ class ImagePublisher # rubocop:disable Metrics/ClassLength
   BASE = /\Aruby:([0-9]+\.[0-9]+\.[0-9]+)-slim(?:-[a-z]+)?\z/
   IMAGE_TAG = /\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\z/
   RESERVED = /\A(?:latest|v[0-9]+(?:\.[0-9]+){0,2}|(?:sha|build|staging)-.*)\z/
+  ISOLATION_OPTIONS = %w[
+    --cap-drop ALL --security-opt no-new-privileges:true --read-only
+    --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777
+  ].freeze
   RUNTIME_CHECK = <<~'CHECK'.freeze
     require 'digest'
     abort 'Ruby changed' unless RUBY_VERSION == ARGV.shift
@@ -21,11 +25,37 @@ class ImagePublisher # rubocop:disable Metrics/ClassLength
     %w[Gemfile Gemfile.lock].each do |file|
       abort "#{file} changed" unless Digest::SHA256.file(file).hexdigest == ARGV.shift
     end
+    hardened = ARGV.shift == 'hardened'
+    if hardened
+      abort 'Unexpected runtime identity' unless [Process.uid, Process.gid] == [1234, 1234]
+      process = File.read('/proc/1/status')
+      abort 'Unexpected runtime umask' unless process.match?(/^Umask:\s+0077$/)
+      abort 'Capabilities present' unless %w[CapEff CapBnd].all? { |set| process.match?(/^#{set}:\s+0+$/) }
+      abort 'New privileges allowed' unless process.match?(/^NoNewPrivs:\s+1$/)
+      root = File.readlines('/proc/self/mountinfo').map(&:split).find { |mount| mount[4] == '/' }
+      abort 'Root filesystem is writable' unless root[5].split(',').include?('ro')
+      %W[config.ru #{Gem.dir} #{Gem.loaded_specs.fetch('puma').full_gem_path}].each do |path|
+        stat = File.stat(path)
+        abort "#{path} is not protected" unless stat.uid.zero? && stat.gid.zero? && (stat.mode & 0o022).zero?
+      end
+      File.write('/tmp/qbop-smoke', 'ok')
+      File.delete('/tmp/qbop-smoke')
+    end
     require 'net/http'
     30.times do
       begin
-        response = Net::HTTP.start('127.0.0.1', 4567, open_timeout: 2, read_timeout: 2) { |http| http.get('/about') }
-        exit 0 if response.code == '200' && response.body.include?(ENV.fetch('VERSION'))
+        Net::HTTP.start('127.0.0.1', 4567, nil, open_timeout: 2, read_timeout: 2) do |http|
+          response = http.get('/about')
+          next unless response.code == '200' && response.body.include?(ENV.fetch('VERSION'))
+
+          if hardened
+            probe = http.get('/healthz')
+            abort 'Local liveness check failed' unless probe.code == '204' && probe.body.to_s.empty?
+            abort 'Readiness is unauthenticated' unless http.get('/api/health').code == '401'
+            abort 'Database permissions are too broad' unless (File.stat('data/qbop.sqlite3').mode & 0o077).zero?
+          end
+          exit 0
+        end
       rescue SystemCallError, Timeout::Error, EOFError
         # Puma may still be starting.
       end
@@ -315,14 +345,18 @@ class ImagePublisher # rubocop:disable Metrics/ClassLength
 
   def smoke_container(ref, architecture) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
     platform = "linux/#{architecture}"
-    run('docker', 'pull', '--platform', platform, ref)
-    container = run('docker', 'run', '-d', '--platform', platform, '--network', 'none',
-                    '-e', 'WEB_AUTH_ENABLED=false', '-e', 'OPN_SKIP=true', '-e', 'QBIT_SKIP=true', ref)
     directory = @env.fetch('SOURCE_DIR', 'source')
+    # Security rebuilds use the original released source, including pre-hardening releases.
+    hardened = File.file?(File.join(directory, 'config/container-entrypoint.sh'))
+    isolation_options = hardened ? ISOLATION_OPTIONS : []
+    run('docker', 'pull', '--platform', platform, ref)
+    container = run('docker', 'run', '-d', '--platform', platform, '--network', 'none', *isolation_options,
+                    '-e', 'WEB_AUTH_ENABLED=false', '-e', 'OPN_SKIP=true', '-e', 'QBIT_SKIP=true', ref)
     ruby = File.read(File.join(directory, '.ruby-version')).strip
     hashes = %w[Gemfile Gemfile.lock].map { |file| Digest::SHA256.file(File.join(directory, file)).hexdigest }
     cpu = architecture == 'amd64' ? 'x86_64-' : 'aarch64-'
-    run('docker', 'exec', container, 'bundle', 'exec', 'ruby', '-e', RUNTIME_CHECK, ruby, cpu, version, commit, *hashes)
+    run('docker', 'exec', container, 'bundle', 'exec', 'ruby', '-e', RUNTIME_CHECK, ruby, cpu, version, commit, *hashes,
+        hardened ? 'hardened' : 'legacy')
   ensure
     if container
       begin

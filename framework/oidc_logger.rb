@@ -1,5 +1,5 @@
 module Framework
-  # Keeps OmniAuth's useful failure type/class while dropping provider-controlled details.
+  # Provider failure strings can include credentials, even in the apparent exception class.
   class OidcLogger
     FAILURE_PREFIX = 'Authentication failure!'.freeze
 
@@ -27,9 +27,7 @@ module Framework
     def sanitize(message)
       return message unless message.is_a?(String) && message.include?(FAILURE_PREFIX)
 
-      prefix, details = message.split(FAILURE_PREFIX, 2)
-      exception_class = details.match(/: ([A-Z][A-Za-z0-9_:]+)(?:,|\z)/)&.captures&.first
-      ["#{prefix}#{FAILURE_PREFIX}", exception_class].compact.join(' ')
+      "(openid_connect) #{FAILURE_PREFIX}"
     end
   end
 end

@@ -1,6 +1,7 @@
 require_relative '../service/port_source'
 require_relative 'authentication_config'
 require_relative 'event_stream'
+require_relative '../service/integration_migration'
 require_relative '../service/opnsense'
 require_relative '../service/proton_wireguard'
 require_relative '../service/proton_wireguard_rotation'
@@ -10,12 +11,13 @@ require_relative '../service/synchronization_configuration'
 module Framework
   # The Web class is a Sinatra application that provides qbop's web UI routes.
   class Web < Sinatra::Application # rubocop:disable Metrics/ClassLength
+    mime_type :webmanifest, 'application/manifest+json'
+
     WIREGUARD_IMPORT_UNAVAILABLE = 'proton wireguard import requires opnsense integration.'.freeze
     SETTINGS_VALUE_UNAVAILABLE = Object.new.freeze
     private_constant :SETTINGS_VALUE_UNAVAILABLE
 
     before do
-      headers 'Cache-Control' => 'no-store' if settings_request?
       unless public_asset_request? || public_authentication_request? || !web_auth_enabled?
         authentication = request.env.fetch('rodauth')
         DB[:accounts].count.zero? ? redirect('/setup') : authentication.require_authentication
@@ -25,8 +27,6 @@ module Framework
         authentication = request.env.fetch('rodauth')
         halt 403 unless authentication.scope.valid_csrf?
       end
-
-      headers 'Cache-Control' => 'no-store' if api_keys_request? || tools_request?
 
       update = Notification.select(:info, :active).where(name: 'update_available').first
       @recent_tag = update&.info
@@ -40,7 +40,6 @@ module Framework
     end
 
     get '/partials/status' do
-      headers 'Cache-Control' => 'no-store'
       load_status
       erb :_status, layout: false
     end
@@ -48,12 +47,15 @@ module Framework
     get '/events' do
       content_type 'text/event-stream'
       headers 'Cache-Control' => 'no-cache', 'X-Accel-Buffering' => 'no'
+      session_check = request.env['qbop.session_check']
+      halt 200, EventStream::SESSION_ENDED if web_auth_enabled? && !session_check.respond_to?(:call)
+
       halt 200 if request.head?
 
       subscriber = Events.subscribe
       halt 503, { 'Retry-After' => '3' }, 'Live updates are busy; reconnect shortly.' unless subscriber
 
-      body EventStream.new(subscriber)
+      body EventStream.new(subscriber, session_check: session_check)
     end
 
     get '/api-docs' do
@@ -63,6 +65,7 @@ module Framework
     get '/api-keys' do
       @new_api_key = request.session.delete(:new_api_key)
       @api_key_error = request.session.delete(:api_key_error)
+      request.env['qbop.record_activity'] = false if @api_key_error
       @api_keys = ApiKey.reverse_order(:created_at, :id).all
 
       erb :api_keys
@@ -72,7 +75,13 @@ module Framework
       @settings_page = true
       @settings_notice = request.session.delete(:settings_notice)
       @settings_error = request.session.delete(:settings_error)
-      @settings_sections = settings_presentation.sections
+      request.env['qbop.record_activity'] = false if @settings_error
+      @running_tls_verification = Service::IntegrationSynchronization.running_tls_verification
+      Setting.db.transaction do
+        @settings_sections = settings_presentation.sections
+        @integration_revisions = settings_service.integration_revisions
+        @previous_integrations = settings_service.previous_integrations
+      end
 
       erb :settings
     end
@@ -81,12 +90,21 @@ module Framework
       entry = settings_entry
       if entry.environment_override?
         request.session[:settings_error] = "#{entry.label} is managed by environment and cannot be edited here."
+        redirect '/settings', 303
+      end
+
+      if entry.redacted_url? && params['value'].to_s.strip.empty?
+        settings_service.check_integration_revision!(entry.key, settings_revision(entry))
+        request.session[:settings_notice] = "#{entry.label} unchanged."
       else
-        changed = settings_effective_value_changed?(entry) { settings_service.set(entry.key, params['value']) }
+        changed = settings_effective_value_changed?(entry) do
+          settings_service.set(entry.key, params['value'], revision: settings_revision(entry))
+        end
         request.session[:settings_notice] = settings_success_message(entry, 'saved', changed: changed)
       end
+      activity_succeeded!
       redirect '/settings', 303
-    rescue Service::Settings::ValidationError => e
+    rescue Service::Settings::ValidationError, Service::IntegrationDestinations::StaleRevision => e
       request.session[:settings_error] = e.message
       redirect '/settings', 303
     rescue Service::Settings::ConfigurationError
@@ -98,8 +116,32 @@ module Framework
       entry = settings_entry
       halt 404, 'No qbop override is stored for this setting.' unless entry.database_value_present?
 
-      changed = settings_effective_value_changed?(entry) { settings_service.delete(entry.key) }
+      changed = settings_effective_value_changed?(entry) do
+        settings_service.delete(entry.key, revision: settings_revision(entry))
+      end
       request.session[:settings_notice] = settings_success_message(entry, 'cleared', changed: changed)
+      activity_succeeded!
+      redirect '/settings', 303
+    rescue Service::Settings::ValidationError => e
+      request.session[:settings_error] = e.message
+      redirect '/settings', 303
+    end
+
+    post '/settings/integrations/:address' do
+      address = integration_address_key
+      revision = params['destination_revision'].to_s
+      unless params['confirm_destination'] == 'yes'
+        raise Service::Settings::ValidationError, 'Confirm the integration destination to continue.'
+      end
+
+      request.session[:settings_notice] = change_integration(address, revision)
+      activity_succeeded!
+      redirect '/settings', 303
+    rescue Service::Settings::ValidationError, Service::IntegrationError => e
+      request.session[:settings_error] = e.message
+      redirect '/settings', 303
+    rescue Sequel::DatabaseError, Service::Settings::ConfigurationError
+      request.session[:settings_error] = 'Integration settings could not be changed. Check the qbop configuration.'
       redirect '/settings', 303
     end
 
@@ -112,6 +154,7 @@ module Framework
       account_notices = [authentication.change_login_notice_flash, authentication.change_password_notice_flash]
       @account_notice = notice if account_notices.include?(notice)
       @account_error = authentication.flash.delete(authentication.flash_error_key)
+      request.env['qbop.record_activity'] = false if @account_error
 
       erb :account
     end
@@ -119,6 +162,7 @@ module Framework
     get '/oidc/error' do
       halt 404 unless authentication_config.oidc_active?
 
+      request.env['qbop.record_activity'] = false
       authentication = request.env.fetch('rodauth')
       @oidc_error = authentication.flash.delete(authentication.flash_error_key)
       @oidc_error ||= Framework::Authentication::OIDC_FAILURE_MESSAGE
@@ -134,10 +178,12 @@ module Framework
     end
 
     post '/api-keys' do
-      issued_key = ApiKey.issue(params['name'])
+      input = request.POST
+      issued_key = ApiKey.issue(input['name'], scope: input.fetch('scope', ApiKey::DEFAULT_SCOPE))
       request.session[:new_api_key] = issued_key.token
+      activity_succeeded!
       redirect '/api-keys', 303
-    rescue ApiKey::InvalidName => e
+    rescue ApiKey::InvalidName, ApiKey::InvalidScope => e
       request.session[:api_key_error] = e.message
       redirect '/api-keys', 303
     end
@@ -149,6 +195,7 @@ module Framework
       halt 404 unless api_key
 
       api_key.delete
+      activity_succeeded!
       redirect '/api-keys', 303
     end
 
@@ -158,40 +205,52 @@ module Framework
     end
 
     post '/wireguard-import' do # rubocop:disable Metrics/BlockLength
-      if opnsense_skipped?
-        load_wireguard_targets
-      else
-        begin
-          @wireguard_instance_uuid = params['wireguardinstance'].to_s.strip
-          @wireguard_peer_uuid = params['wireguardpeer'].to_s.strip
-          config_text = wireguard_config_input(params['wireguardconfig']&.to_s)
-          wireguard = Service::ProtonWireguard.new.import(config_text)
-          result = Service::ProtonWireguardRotation.new(
-            Service::Helpers.new.wireguard_config
-          ).rotate(
+      if request.GET.keys.intersect?(%w[wireguardconfig wireguardfile])
+        halt 422, 'configuration must be provided in the request body'
+      end
+
+      begin
+        input = request.POST
+        @wireguard_instance_uuid = input['wireguardinstance'].to_s.strip
+        @wireguard_peer_uuid = input['wireguardpeer'].to_s.strip
+        helpers = Service::Helpers.new
+        result = helpers.with_wireguard_config(expected_revision: input['destination_revision'].to_s) do |config|
+          wireguard = Service::ProtonWireguard.new.import(wireguard_config_input(input))
+          Service::ProtonWireguardRotation.new(config).rotate(
             wireguard,
             instance_uuid: @wireguard_instance_uuid,
             peer_uuid: @wireguard_peer_uuid,
-            rename_peer: Service::Helpers.new.true?(params['wireguardrenamepeer'])
-          )
-          @wireguard_result = "updated instance #{result[:instance_name]} and peer #{result[:peer_name]}"
-        rescue Service::ProtonWireguardRotation::Busy => e
-          status 409
-          @wireguard_error = e.message
-        rescue Service::ProtonWireguard::ImportError, Service::ProtonWireguardRotation::Error => e
-          @wireguard_error = e.message
-        ensure
-          load_wireguard_targets
+            rename_peer: helpers.true?(input['wireguardrenamepeer'])
+          ) { Source[name: 'opnsense']&.invalidate_opnsense_acknowledgment }
         end
+        @wireguard_result = "updated instance #{result[:instance_name]} and peer #{result[:peer_name]}"
+        activity_succeeded!
+      rescue Service::IntegrationDestinations::Disabled
+        @wireguard_import_unavailable = WIREGUARD_IMPORT_UNAVAILABLE
+      rescue Service::IntegrationDestinations::StaleRevision, Service::ProtonWireguardRotation::Busy,
+             Service::IntegrationSynchronization::Busy => e
+        conflict = true
+        status 409
+        initialize_unloaded_wireguard_targets
+        @wireguard_error = Service::IntegrationError.describe(e)
+      rescue Service::IntegrationError => e
+        @wireguard_error = Service::IntegrationError.describe(e)
+      ensure
+        load_wireguard_targets unless conflict || @wireguard_import_unavailable
       end
 
       erb :tools
     end
 
     post '/pubkey' do
+      halt 422, 'private key must be provided in the request body' if request.GET.key?('privatekey')
+
       helpers = Service::Helpers.new
 
-      @public_key = helpers.generate_wg_public_key(params['privatekey']&.strip)
+      private_key = request.POST['privatekey']
+      @public_key = helpers.generate_wg_public_key(private_key.strip) if private_key.is_a?(String)
+      @public_key ||= 'error generating public key'
+      activity_succeeded! if Service::Helpers::WIREGUARD_PUBLIC_KEY_FORMAT.match?(@public_key)
 
       initialize_unloaded_wireguard_targets
       erb :tools
@@ -201,7 +260,9 @@ module Framework
       helpers = Service::Helpers.new
 
       service = helpers.public_ip_provider(params['select'])
-      @public_ip = service ? "#{service} -> #{helpers.get_public_ip(service)}" : 'unknown provider'
+      address = helpers.get_public_ip(service) if service
+      @public_ip = service ? "#{service} -> #{address}" : 'unknown provider'
+      activity_succeeded! if address && address != Service::Helpers::PUBLIC_IP_LOOKUP_ERROR
 
       initialize_unloaded_wireguard_targets
       erb :tools
@@ -214,7 +275,6 @@ module Framework
     end
 
     get '/partials/logs' do
-      headers 'Cache-Control' => 'no-store'
       load_logs
       erb :_logs, layout: false
     end
@@ -226,7 +286,6 @@ module Framework
     end
 
     get '/partials/history' do
-      headers 'Cache-Control' => 'no-store'
       load_history
       erb :_history, layout: false
     end
@@ -252,30 +311,28 @@ module Framework
       @log_lines = helpers.validate_log_lines(nil)
       @log_reverse = helpers.true?(settings_service.value(:log_reverse))
       @log_to_stdout = helpers.true?(settings_service.value(:log_to_stdout))
-      @port_source_name = Service::PortSource.name(port_source: settings_service.value(:port_source))
+      @port_source_name = Service::SynchronizationConfiguration.configured_port_source(
+        port_source: settings_service.value(:port_source)
+      )
+      @credential_masks = Service::Settings::DIAGNOSTIC_MASKS
       @gluetun_addr = helpers.redact_url_credentials(settings_service.value(:gluetun_addr))
       @gluetun_ssl_verify = settings_service.value(:gluetun_ssl_verify)
       @proton_gateway = settings_service.value(:proton_gateway)
       @opn_skip = helpers.true?(settings_service.value(:opnsense_skip))
-      @opn_interface_addr = settings_service.value(:opnsense_interface_addr)
-      @opn_api_key = '***'
-      @opn_api_secret = '***'
+      @opn_interface_addr = helpers.redact_url_credentials(settings_service.value(:opnsense_interface_addr))
       @opn_alias_name = settings_service.value(:opnsense_alias_name)
       @opn_proton_alias_name = ENV['OPN_PROTON_ALIAS_NAME']
       @opn_ssl_verify = settings_service.value(:opnsense_ssl_verify)
       @qbit_skip = helpers.true?(settings_service.value(:qbit_skip))
-      @qbit_addr = settings_service.value(:qbit_addr)
-      @qbit_api_key = '***'
-      @qbit_user = ENV['QBIT_USER']
-      @qbit_pass = '***'
+      @qbit_addr = helpers.redact_url_credentials(settings_service.value(:qbit_addr))
       @qbit_ssl_verify = settings_service.value(:qbit_ssl_verify)
       auth_config = authentication_config
       @web_auth_enabled = auth_config.web_auth_enabled?
       @oidc_enabled = auth_config.oidc_enabled?
-      @oidc_issuer = auth_config.oidc_issuer
+      @oidc_issuer = helpers.redact_url_credentials(auth_config.oidc_issuer)
       @oidc_client_id = auth_config.oidc_client_id
       @oidc_client_secret = '***'
-      @oidc_public_url = auth_config.oidc_public_url
+      @oidc_public_url = helpers.redact_url_credentials(auth_config.oidc_public_url)
       @oidc_auto_redirect = auth_config.oidc_auto_redirect?
       @local_login_enabled = auth_config.local_login_enabled?
 
@@ -285,6 +342,14 @@ module Framework
     end
 
     private
+
+    def activity_succeeded!
+      request.env['qbop.activity_succeeded'] = true
+    end
+
+    def h(value)
+      Rack::Utils.escape_html(value)
+    end
 
     def settings_service
       @settings_service ||= Service::Settings.new
@@ -296,6 +361,28 @@ module Framework
 
     def settings_entry
       settings_presentation.find(params['key']) || halt(404, 'Setting not found.')
+    end
+
+    def settings_revision(entry)
+      params['destination_revision'].to_s if Service::IntegrationDestinations.address_key(entry.key)
+    end
+
+    def integration_address_key
+      Service::IntegrationDestinations::CREDENTIALS.keys.find { |key| key.to_s == params['address'] } ||
+        halt(404, 'Integration not found.')
+    end
+
+    def change_integration(address, revision)
+      if params['action'] == 'discard'
+        settings_service.discard_previous_integration!(address, revision:)
+        return 'Previous integration settings discarded.'
+      end
+      Service::IntegrationMigration.new(settings_service).migrate(
+        address,
+        revision:, url: params['address_value'], credentials: params,
+        reuse: params['reuse_credentials'] == 'yes', restore: params['action'] == 'restore'
+      )
+      'Integration destination confirmed. Restart qbop to apply it to synchronization.'
     end
 
     def settings_effective_value_changed?(entry)
@@ -316,6 +403,7 @@ module Framework
     def settings_success_message(entry, action, changed:)
       message = "#{entry.label} #{action}."
       return message unless entry.restart_required? && changed
+      return "#{message} Restart qbop to apply this change to browser sessions." if entry.session_limit?
 
       "#{message} Restart qbop to apply this change to the running synchronization job."
     end
@@ -329,6 +417,7 @@ module Framework
       stats = Stat.by_source_name
 
       config = Service::SynchronizationConfiguration.current(settings_service)
+      @worker, @health = Service::SynchronizationConfiguration.health_status(config) { opnsense_status_source }
       configured = Service::SynchronizationConfiguration.resolve(settings_service)
       @synchronization_restart_required = config.source_or_skip_changed?(configured)
       @configured_port_source = configured.port_source
@@ -337,31 +426,63 @@ module Framework
         source_id: nil, source_name: @port_source_name, current_port: nil, same_port: 0,
         updated_at: nil, last_checked: nil
       )
-      @opn_stats = stats['opnsense']
       @qbit_stats = stats['qbit']
 
-      @port_connected = helpers.connected_to_service?(@port_stats.last_checked, loop_frequency: config.loop_freq)
-      @opn_connected = helpers.connected_to_service?(@opn_stats.last_checked, loop_frequency: config.loop_freq)
-      @qbit_connected = helpers.connected_to_service?(@qbit_stats.last_checked, loop_frequency: config.loop_freq)
-
       @port_delta = helpers.time_delta_to_s(@port_stats.last_checked, @port_stats.updated_at)
-      @opn_delta = helpers.time_delta_to_s(@opn_stats.last_checked, @opn_stats.updated_at)
       @qbit_delta = helpers.time_delta_to_s(@qbit_stats.last_checked, @qbit_stats.updated_at)
 
-      @opn_skip = config.opnsense_skip
-      @qbit_skip = config.qbit_skip
-
       @port_longest_time_on_same_port = helpers.seconds_to_s(@port_stats.same_port)
-      @opn_longest_time_on_same_port = helpers.seconds_to_s(@opn_stats.same_port)
+      @opn_longest_time_on_same_port = helpers.seconds_to_s(stats['opnsense']&.same_port || 0)
       @qbit_longest_time_on_same_port = helpers.seconds_to_s(@qbit_stats.same_port)
 
-      @transition = PortTransition.where(new_port: @port_stats.current_port,
-                                         source_name: @port_source_name).order(Sequel.desc(:id)).first
-      @opn_sync_status = if Source[name: 'opnsense'].counter&.pending_apply_port
-                           'pending'
-                         else
-                           @transition&.sync_status('opnsense')
-                         end
+      @qbit_attention = qbit_attention if @health['qbit'] == 503
+      load_opnsense_status(helpers) unless @health['opnsense'] == 'skipped'
+    end
+
+    def opnsense_status_source
+      return @opnsense_status_source if defined?(@opnsense_status_source)
+
+      @opnsense_status_source = Service::SynchronizationConfiguration.opnsense_status_source(settings_service)
+    end
+
+    def load_opnsense_status(helpers)
+      target = opnsense_status_source
+      @opn_stats = target&.opnsense_status_stat || Stat::Snapshot.new(
+        source_id: nil, source_name: 'opnsense', current_port: 0, same_port: 0, updated_at: nil, last_checked: nil
+      )
+      @opn_delta = helpers.time_delta_to_s(@opn_stats.last_checked, @opn_stats.updated_at)
+      @opn_saved_port = target&.opnsense_saved_port
+      @opn_attention = opnsense_attention(target) if @health['opnsense'] == 503
+    end
+
+    def opnsense_attention(target)
+      return 'Waiting for a saved alias read.' unless target
+
+      port = @port_stats.current_port
+      transition = PortTransition.latest_for_port(port, @port_source_name, target: target.counter.opnsense_target)
+      return 'Alias reconciliation failed.' if transition&.sync_status('opnsense') == 'error'
+      return 'Alias apply pending.' if port && target.pending_apply_port == port
+
+      'Waiting for current alias reconciliation.'
+    end
+
+    def qbit_attention
+      transition = PortTransition.latest_for_port(@port_stats.current_port, @port_source_name)
+      case transition&.sync_status('qbit')
+      when 'pending' then 'Port sync pending.'
+      when 'error' then 'Port sync failed.'
+      else 'Waiting for current port reconciliation.'
+      end
+    end
+
+    def port_source_attention
+      case @worker
+      when :starting then 'Waiting for the synchronization worker to start.'
+      when :configuration_error then 'Correct the configuration and restart qbop.'
+      when :retrying then 'The synchronization worker is retrying.'
+      when :stopped then 'The synchronization worker is stopped.'
+      else 'Waiting for a fresh forwarded port.'
+      end
     end
 
     def load_logs
@@ -391,16 +512,8 @@ module Framework
       [AuthenticationConfig::OIDC_FAILURE_PATH, AuthenticationConfig::LOGGED_OUT_PATH].include?(request.path_info)
     end
 
-    def api_keys_request?
-      request.path_info == '/api-keys' || request.path_info.start_with?('/api-keys/')
-    end
-
-    def tools_request?
-      ['/tools', '/wireguard-import', '/pubkey', '/public-ip'].include?(request.path_info)
-    end
-
-    def wireguard_config_input(pasted_config)
-      upload = params['wireguardfile']
+    def wireguard_config_input(input)
+      upload = input['wireguardfile']
       if upload.is_a?(Hash)
         tempfile = upload[:tempfile] || upload['tempfile']
         if tempfile.respond_to?(:read)
@@ -409,7 +522,7 @@ module Framework
         end
       end
 
-      pasted_config
+      input['wireguardconfig']
     end
 
     def load_wireguard_targets
@@ -419,9 +532,10 @@ module Framework
         return
       end
 
-      @wireguard_targets = Service::Opnsense.new(Service::Helpers.new.wireguard_config).wireguard_targets
-    rescue Service::Opnsense::WireguardImportError => e
-      @wireguard_targets_error = e.message
+      config, @wireguard_revision = Service::Helpers.new.wireguard_connection
+      @wireguard_targets = Service::Opnsense.new(config).wireguard_targets
+    rescue Service::IntegrationError => e
+      @wireguard_targets_error = Service::IntegrationError.describe(e)
     end
 
     def initialize_unloaded_wireguard_targets

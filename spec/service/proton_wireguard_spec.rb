@@ -146,7 +146,7 @@ RSpec.describe Service::ProtonWireguard do # rubocop:disable Metrics/BlockLength
       expect { described_class.new(helpers).import(duplicate_peer) }
         .to raise_error(described_class::ImportError, /exactly one \[Peer\] section/)
       expect { described_class.new(helpers).import(unsupported_section) }
-        .to raise_error(described_class::ImportError, /unsupported wireguard section \[Unknown\]/)
+        .to raise_error(described_class::ImportError, 'unsupported wireguard section')
     end
   end
 
@@ -213,7 +213,7 @@ RSpec.describe Service::ProtonWireguard do # rubocop:disable Metrics/BlockLength
     executable = config.sub('PrivateKey =', "PostUp = touch /tmp/example\nPrivateKey =")
 
     expect { described_class.new(helpers).import(executable) }
-      .to raise_error(described_class::ImportError, /unsupported Interface setting PostUp/)
+      .to raise_error(described_class::ImportError, /unsupported Interface setting on line/)
   end
 
   it 'rejects oversized configurations before parsing them' do

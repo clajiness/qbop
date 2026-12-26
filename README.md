@@ -2,113 +2,126 @@
 
 # qbop
 
-qbop synchronizes a forwarded port from ProtonVPN or Gluetun with OPNsense and qBittorrent. Its Docker image provides a web UI and API at `http://<host_ip>:4567/`.
-
-See [Quick Start](#quick-start) for a new installation or [Updating qbop](#updating-qbop) for an existing one.
+qbop keeps the forwarded port from ProtonVPN or Gluetun in sync with an OPNsense firewall alias and qBittorrent's listening port. The Docker image includes a web UI and JSON API.
 
 ## What qbop does
 
-- Maintains a ProtonVPN NAT-PMP lease or reads the forwarded port from Gluetun
-- Updates OPNsense firewall aliases and qBittorrent's listening port when those integrations are enabled
+- Renews a ProtonVPN NAT-PMP lease or reads the forwarded port from Gluetun
+- Updates either downstream integration when enabled
 - Imports a ProtonVPN WireGuard configuration into an existing OPNsense instance and peer
-- Keeps the 500 most recent port transitions and their synchronization status
+- Shows live status and logs, and keeps the 500 most recent port transitions
 
 ## Contents
 
 - [Requirements and integrations](#requirements-and-integrations)
 - [Quick Start](#quick-start)
-- [Installation](#installation)
-- [Updating qbop](#updating-qbop)
-- [Configuration](#configuration)
+- [Installation](#installation) and [upgrades](#updating-qbop)
+- [Configuration](#configuration) and [ENV variable reference](#env-variables)
 - [Integration setup](#integration-setup)
+  - [OPNsense API permissions](#opnsense-api-permissions)
 - [Authentication](#authentication)
 - [ProtonVPN WireGuard importer](#protonvpn-wireguard-importer)
 - [API](#api)
-- [Upgrading to v3.6.0](#upgrading-to-v360)
-- [Upgrading from qbop 2.x to 3.0](#upgrading-from-qbop-2x-to-30)
-- [Operational details and troubleshooting](#operational-details-and-troubleshooting)
-- [Architecture and implementation](#architecture-and-implementation)
+- [Troubleshooting](#troubleshooting)
+- [Additional documentation](#additional-documentation)
+- [License](#license)
 
 ## Requirements and integrations
 
-- [Docker Engine](https://docs.docker.com/engine/install/) running Linux containers on AMD64 or ARM64
-- [ProtonVPN](https://protonvpn.com/support/port-forwarding) for the default NAT-PMP source, or [Gluetun](https://github.com/passteque/gluetun) with port forwarding enabled
-- Optional [OPNsense](https://docs.opnsense.org/) and [qBittorrent](https://www.qbittorrent.org/) integrations. Use `OPN_SKIP=true` or `QBIT_SKIP=true` to skip an integration.
+- [Docker Engine](https://docs.docker.com/engine/install/) with Compose and AMD64 or ARM64 Linux containers
+- [ProtonVPN](https://protonvpn.com/support/port-forwarding) with NAT-PMP, or [Gluetun](https://github.com/qdm12/gluetun) with port forwarding enabled
+- Optional [OPNsense](https://docs.opnsense.org/) and [qBittorrent](https://www.qbittorrent.org/) connections
 
 ## Quick Start
 
-1. Clone the repository and open the Compose directory:
+1. Clone the repository and open the Compose directory.
 
    ```bash
    git clone https://github.com/clajiness/qbop
    cd qbop/docker-compose
    ```
 
-2. Review `docker-compose.yml` and your networking. Route qbop through ProtonVPN in the default mode, or give it access to Gluetun's control API in Gluetun mode. The sample expects that network access to be configured separately. See [Integration setup](#integration-setup).
-3. Start qbop:
+2. Review `docker-compose.yml` and configure network access. ProtonVPN is the default and qbop must be routed through its tunnel. For Gluetun, qbop needs access to its control API. See [Integration setup](#integration-setup).
+3. Start qbop.
 
    ```bash
    docker compose up -d
    ```
 
-4. Open `http://<host_ip>:4567/` and create the administrator at `/setup`.
-5. In **Settings**, use Proton and adjust its gateway if needed, or select Gluetun and enter its control API settings. Configure or skip OPNsense and qBittorrent.
+4. Open `http://<host_ip>:4567/` and create the administrator at `/setup`. Keep the initial setup page on a trusted network.
+5. Open **settings**. Under **Application**, set **PORT_SOURCE** to `proton` or `gluetun` and save. Expand the corresponding source section to set its connection values. Expand **OPNsense** and **qBittorrent** to configure them, or save `true` for **OPN_SKIP** or **QBIT_SKIP** to disable either one.
 6. Restart qbop to apply the synchronization settings.
 
    ```bash
    docker compose restart qbop
    ```
 
-The UI stays available during setup. Status indicators and `/api/health` reflect [successful synchronization checks](#api) as they complete.
+The UI stays available while synchronization is being configured. The dashboard uses the same readiness checks as the [authenticated health endpoint](#api). Green means qbop has a fresh forwarded port, has reconciled the saved OPNsense alias, or has synchronized qBittorrent, depending on the row. Red means that check is unready. Gray means the integration is disabled.
+
+Unready rows show a status message and a **View logs** link. The source row can report worker startup, retries, configuration problems, a stopped worker, or a stale forwarded port. Integration rows show when reconciliation is waiting, pending, or failed. If a saved source or integration enablement change requires a restart, the dashboard shows a notice and continues to display readiness for the running configuration.
 
 ## Installation
 
-The [Compose sample](docker-compose/docker-compose.yml) uses the [published image](https://github.com/clajiness/qbop/pkgs/container/qbop) and enables local browser login. It mounts `data` at `/opt/qbop/data/` and `log` at `/opt/qbop/log/`. Keep the data volume across replacements to retain the database, session secret, and settings encryption key. See [Encrypted credentials and backups](#encrypted-credentials-and-backups).
+The [Compose sample](docker-compose/docker-compose.yml) uses [`ghcr.io/clajiness/qbop:latest`](https://github.com/clajiness/qbop/pkgs/container/qbop). The `latest` tag tracks the current stable image. Use `main` or a [branch tag](docs/image-publishing.md#development-branch-names) to select a development build.
+
+The sample enables local browser sign-in and mounts named volumes at `/opt/qbop/data/` and `/opt/qbop/log/`. Keep the data volume across container replacements to retain the database, session secret, and settings encryption key.
+
+The image runs as UID/GID `1234:1234`. The sample drops all capabilities, sets no-new-privileges, uses a read-only root with a writable 16 MiB `/tmp`, and gives qbop 16 minutes to stop. For plain Docker, keep the same volume paths and add these options to `docker run` or `docker create`.
+
+```bash
+--cap-drop=ALL --security-opt=no-new-privileges:true --read-only \
+  --tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 --stop-timeout=960
+```
+
+Docker checks process liveness with `GET /healthz` over container loopback. A successful check returns an empty HTTP 204. Bearer-authenticated `/api/health` checks synchronization readiness.
 
 ### Updating qbop
 
-Back up your Compose file and data volume. Update any pinned release tag when moving to a new release, or select the updated digest if you pin by digest.
+Before upgrading from v3.7.3, review the [v4.0.0 release notes](docs/releases/v4.0.0.md) for breaking changes, migration requirements, and rollback. For earlier versions, see [Upgrading and recovery](docs/upgrading.md).
 
-```bash
-docker compose pull qbop
-docker compose up -d --force-recreate qbop
-```
+1. Schedule the replacement outside a WireGuard import. Run `docker compose stop qbop` **before** backing up the entire data volume, including SQLite sidecars and both secret files. Back up your Compose and ENV files and record the previous image tag or digest.
+2. Update the image reference if pinned. Bring over `cap_drop`, `security_opt`, `read_only`, `tmpfs`, and `stop_grace_period: 16m` from the sample. Keep your existing mounts.
+3. Check the data and log ownership and modes. Repair legacy volumes if needed. Fresh volumes get the required permissions from the image. [Existing volume permissions](#existing-volume-permissions)
+4. Pull the selected image and recreate qbop.
 
-For older installations, see the notes for [v3.6.0 settings and migrations](#upgrading-to-v360) and [2.x to 3.0 authentication changes](#upgrading-from-qbop-2x-to-30).
+   ```bash
+   docker compose pull qbop
+   docker compose up -d --force-recreate qbop
+   ```
+
+5. Sign in again after the v4.0.0 upgrade. Confirm any required destinations and verify synchronization and API access.
+
+#### Existing volume permissions
+
+Use the host mapping for container UID/GID `1234:1234`, directory mode `0700`, and file mode `0600`. For the repair commands and rootless Docker notes, see [Existing volume permissions](docs/upgrading.md#existing-volume-permissions).
 
 ### Image tags
 
-- `latest` tracks the newest stable release.
-- `v3` tracks the newest 3.x release, `v3.7` tracks the newest 3.7.x patch, and a tag such as `v3.7.2` selects that release.
-- `main` and [branch tags](docs/image-publishing.md#development-branch-names) track development builds.
-- `build-<commit-sha12>-<run-id>-<attempt>` identifies an immutable, validated build.
-- Legacy `v2` and `sha-<commit-sha12>` tags remain available for older deployments.
+Major and minor tags track their stable release lines. The major, minor, and patch tags associated with v4.0.0 are `v4`, `v4.0`, and `v4.0.0`. Use an immutable `build-<commit-sha12>-<run-id>-<attempt>` tag or an image digest to pin a validated build. Legacy `v2` and `sha-<commit-sha12>` tags remain available.
 
 ### Automated container security rebuilds
 
-**Upstream security rebuild** checks the latest stable release daily and builds a fresh image when its Ruby base-image digest changes or publication is incomplete. It refreshes Debian packages using the released source, pinned Ruby version, and locked gems. Changes to Ruby or gem versions ship in a new qbop release.
-
-After AMD64 and ARM64 checks pass, the workflow refreshes the current release's exact, minor, major, and `latest` tags. [Update qbop](#updating-qbop) to pick up the refreshed image. See the [publishing runbook](docs/image-publishing.md) for forced refreshes and recovery from interrupted publication.
+The daily upstream check can refresh the current stable release's image and release tags after AMD64 and ARM64 validation. Pull and recreate qbop to use a refreshed image. [Rebuild triggers and tag policy](docs/image-publishing.md#rebuilds-and-tag-policy)
 
 ## Configuration
 
-Use **Settings** at `/settings` to save application, integration, and logging values in SQLite, or manage them through Compose environment variables. Authentication and OIDC use environment variables.
+Open **settings** at `/settings` and expand a section. The editor covers **Application**, **Browser sessions**, **ProtonVPN**, **Gluetun**, **OPNsense**, **qBittorrent**, and **Logging**. Browser sign-in methods, OIDC, and CSP use ENV.
 
-An authoritative environment variable takes precedence over a saved setting, which takes precedence over the default. Environment-managed controls are read-only.
+An environment value takes precedence over a saved Settings override, which takes precedence over the built-in default. **Managed by environment** identifies a disabled editor and the controlling variable. **Save** creates an override even when you save the default. **Clear qbop override** removes an existing saved value, including an inactive override under ENV.
 
-**Save** creates a database override, even when you save the displayed default. **Clear qbop override** removes the saved value even while an ENV variable takes precedence. Manage environment variables separately in Compose.
+Blank ENV placeholders usually let saved values take effect. Without a saved value, `UI_MODE`, the three `LOG_*` settings, `OPN_SKIP`, `OPN_INTERFACE_ADDR`, `OPN_API_KEY`, `OPN_API_SECRET`, `QBIT_SKIP`, `QBIT_ADDR`, `QBIT_USER`, and `QBIT_PASS` preserve legacy blanks. A blank `PORT_SOURCE` is invalid for the worker. Blank session limits are invalid at app startup. Explicit values such as `false` and `0` override saved values where supported.
 
-Empty ENV placeholders generally let saved values take effect. Some retain their legacy blank behavior when no saved value exists. An explicitly blank `PORT_SOURCE` fails startup, and an explicit boolean `false` overrides the saved value. For firewall aliases, qbop uses the first populated value from `OPN_ALIAS_NAME`, `OPN_PROTON_ALIAS_NAME`, and the saved alias, in that order.
+For firewall aliases, qbop uses the first populated value from `OPN_ALIAS_NAME`, `OPN_PROTON_ALIAS_NAME`, and the saved alias, in that order. When Settings redacts a saved URL, leave **Replacement URL** blank to keep it, enter the complete URL to replace it, or clear the saved override.
 
 ### Restart behavior
 
-Run `docker compose restart qbop` after saving a setting marked **Restart required**. `UI_MODE`, `LOG_LINES`, and `LOG_REVERSE` apply on the next request.
+After saving a value marked **Restart required**, run `docker compose restart qbop`. `UI_MODE`, `LOG_LINES`, and `LOG_REVERSE` apply on the next request. Recreate the container with `docker compose up -d --force-recreate qbop` after editing Compose ENV.
 
-Status and health use the running job's settings. The About page shows configured values, including changes awaiting a restart. See [API](#api) for pending-restart metadata.
+Changing an effective integration URL or credential pauses its background synchronization until restart. A cycle already using the previous connection can finish before the change is saved. The dashboard and health report the running worker's configuration. Expand **technical details** on **about** to see configured values, the schema and Ruby versions, and the Gemfile. Reload **about** for current uptime.
 
 ### Moving from ENV to Settings
 
-To move an ENV-managed setting into the UI:
+To move an ENV-managed setting into the UI, keep its current value handy.
 
 1. Remove the assignment shown in Settings from Compose or its environment source. For aliases, check both `OPN_ALIAS_NAME` and `OPN_PROTON_ALIAS_NAME`.
 2. Recreate qbop to apply the new environment and retain its volumes.
@@ -121,30 +134,37 @@ To move an ENV-managed setting into the UI:
 
 qbop may use a default or lack a required value until you save the new setting. Transfer any ENV values you want to keep by entering them in Settings.
 
+#### Moving browser session limits from ENV to Settings
+
+Both limits must form a valid pair at each restart, including after a fallback to a saved value or default. Follow the [session limit migration and recovery procedure](docs/upgrading.md#moving-browser-session-limits-from-env-to-settings).
+
 ### Encrypted credentials and backups
 
-qbop encrypts integration API keys, usernames, and passwords saved in SQLite with AES-256-GCM. The first credential save creates `data/settings_encryption_key.txt`. Browser sessions use a separate `data/session_secret.txt`.
+Stop qbop before backing up or restoring its data volume. Keep the SQLite database and its original `data/settings_encryption_key.txt` together and protect the backup. [Credential storage and recovery](docs/security.md#encrypted-credentials-and-backups)
 
-**Stop qbop before backing up or restoring the entire data volume.** Restore the SQLite database and its original encryption key from the same backup. Keep backups private and preserve writable ownership for UID/GID `1234` and mode `0600` for the key and its `.lock` file.
+### Integration URLs and HTTPS upgrades
 
-If the key is missing, corrupt, or mismatched, restore the original from backup. Login and Settings remain available, but synchronization and credential replacement can fail until recovery.
+Use the final HTTP(S) base URL, including any proxy prefix, and enter credentials in their dedicated settings. Integration requests use that URL directly and reject redirects. HTTPS verifies certificates and hostnames by default. Explicit HTTP sends credentials in plaintext. Disabling verification on HTTPS exposes credentials to server impersonation. Use a trusted private CA when needed. OIDC and GitHub always verify certificates. [Private CA setup and TLS behavior](docs/security.md#integration-urls-and-https-upgrades)
 
-If you cannot recover the original key, clear **every saved integration credential, including usernames**, in Settings. After clearing them, stop qbop and remove any corrupt settings key file. Start qbop, re-enter the credentials, then restart to apply them. qbop reuses a valid settings key or generates one when the key file and dependent records are both absent. Keep the browser session secret separate.
+#### Confirm or move an integration
+
+Expand the integration in **settings**, open **Confirm or move this integration**, approve the destination and credentials, then select **Test and activate**. The test must succeed before qbop activates the destination. See [destination changes and restore](docs/upgrading.md#confirm-or-move-an-integration) for ENV-managed URLs, legacy prefixes, and **Test and restore**.
 
 ### ENV Variables
 
-A blank default means you must supply a value when the integration requires it. See [Integration setup](#integration-setup) and [Authentication](#authentication) for those requirements.
+A blank default means the variable defaults to unset. Supply a value when the enabled integration or sign-in method requires it. See [Integration setup](#integration-setup) and [Authentication](#authentication) for those requirements.
 
-Settings validates booleans, integer ranges, and nonblank credentials without control characters. Saved HTTP(S) URLs require a host and a valid port and reject userinfo, query strings, and fragments. Use root URLs for OPNsense and qBittorrent. `GLUETUN_ADDR` also accepts a path prefix.
+Use `true` or `false` for booleans. Quote them in Compose mapping syntax. Settings validates saved choices, integer ranges, URLs, and nonblank credentials without control characters.
 
 #### Core application settings
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `UI_MODE` | `dark` | Web UI mode: `dark` or `light`. |
-| `LOOP_FREQ` | `45` | Seconds between job loops. Must be a positive integer; the default is recommended by ProtonVPN. |
-| `REQUIRED_ATTEMPTS` | `3` | Number of loops in which a downstream port differs from the selected source's forwarded port before updating that integration. Range: 1–10; shared by both sources. |
-| `PORT_SOURCE` | `proton` | Forwarded-port source: `proton` or `gluetun`. A present blank ENV value or unsupported source fails startup. |
+| `LOOP_FREQ` | `45` | Target seconds between poll starts. Use positive integers. Invalid ENV values resolve to `45`. Proton caps the interval at 45 seconds to renew its 60-second lease. |
+| `REQUIRED_ATTEMPTS` | `3` | Number of loops in which a downstream port differs from the selected source's forwarded port before updating that integration. Use 1–10 for either source. ENV values that resolve outside that range use `3`. |
+| `PORT_SOURCE` | `proton` | Forwarded-port source: `proton` or `gluetun`. A blank or unsupported ENV value prevents synchronization from starting. |
+| `SSL_CERT_FILE` | System CA file | Optional path to a PEM CA bundle for Ruby/OpenSSL, including integrations, OIDC, and GitHub. ENV only. [Private CA setup](docs/security.md#integration-urls-and-https-upgrades) |
 
 #### ProtonVPN settings
 
@@ -162,38 +182,38 @@ These settings apply only when `PORT_SOURCE=gluetun`.
 | `GLUETUN_API_KEY` | | Control API key sent as `X-API-Key`. Takes precedence over Basic credentials. |
 | `GLUETUN_USER` | | HTTP Basic username; requires `GLUETUN_PASS` when no API key is configured. |
 | `GLUETUN_PASS` | | HTTP Basic password; requires `GLUETUN_USER` when no API key is configured. If neither authentication method is configured, requests are unauthenticated. |
-| `GLUETUN_SSL_VERIFY` | `false` | [`true`/`false`] Verify certificates for the Gluetun client only. |
+| `GLUETUN_SSL_VERIFY` | `true` | Verify HTTPS certificates and hostnames. See the [risks of opting out](#integration-urls-and-https-upgrades). |
 
 #### OPNsense settings
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `OPN_SKIP` | `false` | [`true`/`false`] Skip OPNsense synchronization and WireGuard import. If `true`, its connection settings are not required. |
-| `OPN_INTERFACE_ADDR` | | Root HTTP(S) URL for the OPNsense API. A trailing `/` is accepted for saved values. |
+| `OPN_SKIP` | `false` | Skip OPNsense synchronization and WireGuard import. If `true`, its connection settings are not required. |
+| `OPN_INTERFACE_ADDR` | | HTTP(S) base URL for the OPNsense API. Supports a reverse-proxy path prefix. |
 | `OPN_API_KEY` | | OPNsense API Key |
 | `OPN_API_SECRET` | | OPNsense API Secret |
 | `OPN_ALIAS_NAME` | | Preferred firewall alias used for the selected source's forwarded port. A populated value takes precedence over `OPN_PROTON_ALIAS_NAME`. For example, `vpn_forwarded_port`. |
 | `OPN_PROTON_ALIAS_NAME` | | Supported backwards-compatible fallback when `OPN_ALIAS_NAME` is unset, empty, or whitespace-only. Existing configurations continue working. |
-| `OPN_SSL_VERIFY` | `false` | [`true`/`false`] Verify OPNsense TLS certificates. Defaults to `false` for self-signed/private deployments. |
-
-The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/about` returns it as `opn_alias_name`. The existing `opn_proton_alias_name` API field continues showing the configured legacy value.
+| `OPN_SSL_VERIFY` | `true` | Verify HTTPS certificates and hostnames. See the [risks of opting out](#integration-urls-and-https-upgrades). |
 
 #### qBittorrent settings
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `QBIT_SKIP` | `false` | [`true`/`false`] Skip qBittorrent synchronization. If `true`, its connection settings are not required. |
-| `QBIT_ADDR` | | Root HTTP(S) URL for the qBittorrent Web API. A trailing `/` is accepted for saved values. |
-| `QBIT_API_KEY` | | qBittorrent API key. If set, this is used instead of `QBIT_USER` and `QBIT_PASS`. Requires qBittorrent 5.2.0 or newer. |
+| `QBIT_SKIP` | `false` | Skip qBittorrent synchronization. If `true`, its connection settings are not required. |
+| `QBIT_ADDR` | | HTTP(S) base URL for the qBittorrent Web API. Supports a reverse-proxy path prefix. |
+| `QBIT_API_KEY` | | qBittorrent API key. Takes precedence over `QBIT_USER` and `QBIT_PASS`. Requires [qBittorrent 5.2.0 or newer](https://www.qbittorrent.org/news). |
 | `QBIT_USER` | | qBittorrent username. Used when `QBIT_API_KEY` is not set. |
 | `QBIT_PASS` | | qBittorrent password. Used when `QBIT_API_KEY` is not set. |
-| `QBIT_SSL_VERIFY` | `false` | [`true`/`false`] Verify qBittorrent TLS certificates. Defaults to `false` for self-signed/private deployments. |
+| `QBIT_SSL_VERIFY` | `true` | Verify HTTPS certificates and hostnames. See the [risks of opting out](#integration-urls-and-https-upgrades). |
 
 #### Authentication and OIDC settings
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `WEB_AUTH_ENABLED` | `true` | Require browser authentication for the web UI. Disable only if the UI is protected by another trusted access layer. |
+| `WEB_SESSION_IDLE_SECONDS` | `1800` | Seconds of inactivity before a browser session expires. Set to `0` to disable the idle limit. Automatic live updates do not count. |
+| `WEB_SESSION_MAX_AGE_SECONDS` | `43200` | Seconds after sign-in before a browser session expires, regardless of activity. Set to `0` to disable the maximum age. |
 | `LOCAL_LOGIN_ENABLED` | `true` | Offer and accept local password login. This does not remove the local account, setup, account management, or password recovery. |
 | `OIDC_ENABLED` | `false` | Enable optional OpenID Connect browser authentication. OIDC is not initialized when disabled. |
 | `OIDC_ISSUER` | | HTTPS issuer URL used for standard OIDC discovery, such as `https://id.example.com`. Required when OIDC and browser authentication are enabled. HTTP issuers are rejected, including on loopback. |
@@ -201,12 +221,13 @@ The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/ab
 | `OIDC_CLIENT_SECRET` | | Confidential OIDC client secret. Required when OIDC and browser authentication are enabled. |
 | `OIDC_PUBLIC_URL` | | Externally reachable qbop origin, such as `https://qbop.example.com`, without a path. Used for fixed callback URLs and required when OIDC and browser authentication are enabled. |
 | `OIDC_AUTO_REDIRECT` | `false` | Automatically submit the CSRF-protected OIDC sign-in form at `/login` when local login is disabled. Requires `OIDC_ENABLED=true` when browser authentication is enabled. |
+| `CSP_MODE` | `enforce` | Apply the [browser security policy](#browser-security-and-reverse-proxies) or use `report-only` for compatibility testing. Other values prevent startup. ENV only. |
 
 #### Logging settings
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `LOG_LINES` | `50` | Default number of log lines displayed on `/logs` and `/api/logs`. Saved values: 1–5000. |
+| `LOG_LINES` | `50` | Default number of log lines displayed on `/logs` and `/api/logs`. Save 1–5000 in Settings. Display falls back to `50` for nonpositive values and caps the count at 5000. |
 | `LOG_REVERSE` | `false` | Reverse the display order of log lines, showing newest logs at the top when enabled. |
 | `LOG_TO_STDOUT` | `false` | Log to stdout instead of the default log directory. See [Logging](#logging) for the effect on `/logs`. |
 
@@ -216,23 +237,48 @@ The About page displays the effective alias under `OPN_ALIAS_NAME`, and `/api/ab
 
 Route qbop through ProtonVPN so it can reach `PROTON_GATEWAY` and request a forwarded port. Generate ProtonVPN WireGuard configurations with NAT-PMP (Port Forwarding) enabled and Moderate NAT disabled.
 
-For OPNsense, follow its [WireGuard selective-routing guide](https://docs.opnsense.org/manual/how-tos/wireguard-selective-routing.html) and [API setup guide](https://docs.opnsense.org/development/how-tos/api.html). Save the OPNsense address and API credentials, set `OPN_ALIAS_NAME` to the forwarded-port firewall alias, and restart qbop.
+For OPNsense, follow its [WireGuard selective-routing guide](https://docs.opnsense.org/manual/how-tos/wireguard-selective-routing.html). To rotate an existing tunnel using a new ProtonVPN configuration, see the [WireGuard importer](#protonvpn-wireguard-importer).
 
-To rotate an existing tunnel using a new ProtonVPN configuration, see the [WireGuard importer](#protonvpn-wireguard-importer).
+### OPNsense API permissions
+
+Configure one API key and secret for a dedicated OPNsense user. Grant the privileges for the features you use.
+
+| Feature | Required OPNsense privilege | Privilege ID |
+| :--- | :--- | :--- |
+| Port synchronization only | Firewall: Alias: Edit | [`page-firewall-alias-edit`](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Core/ACL/ACL.xml) |
+| WireGuard import only | VPN: WireGuard: Configuration | [`page-wireguard-config`](https://github.com/opnsense/core/blob/master/src/opnsense/mvc/app/models/OPNsense/Wireguard/ACL/ACL.xml) |
+| Both features | Both privileges | `page-firewall-alias-edit` and `page-wireguard-config` |
+
+qbop uses the [firewall API](https://docs.opnsense.org/development/api/core/firewall.html) to find, read, update and apply the alias. The [WireGuard API](https://docs.opnsense.org/development/api/core/wireguard.html) calls for discovery, configuration changes, reconfiguration, runtime checks and rollback all use the same WireGuard privilege.
+
+`OPN_SKIP=true` disables both features. For WireGuard import, leave it set to `false`. With only the WireGuard privilege, imports can work, but the background job still attempts alias synchronization when a forwarded port is available and reports an error if the alias is missing or the account lacks access.
+
+**Protect the key and secret.** These privileges also allow changes to other firewall aliases and other WireGuard instances and peers. Each API key inherits its owner's effective privileges. Separate keys for the same user cannot limit access by feature.
+
+#### Create a dedicated account
+
+1. In **System → Access → Users**, click **+** to add `svc_qbop`. Select **Scrambled Password** to discourage interactive login. Keep the account enabled, leave **Login shell** unset and **Authorized Keys** empty, and do not join any administrator groups.
+2. Assign only the required **Privileges** from the table and save. For optional source restrictions, leave the user's privileges empty and grant them through a dedicated group under **System → Access → Groups**. Add `svc_qbop` to that group and limit [Source Networks](https://docs.opnsense.org/manual/users.html) to qbop's source network as seen by OPNsense.
+3. On the `svc_qbop` row in **Users**, click **Create and download API key for this user**. Store the [key and secret](https://docs.opnsense.org/manual/how-tos/user-local.html#creating-and-maintaining-api-keys) securely. OPNsense provides the secret only once.
+4. In **settings → OPNsense**, set `OPN_INTERFACE_ADDR` to the OPNsense HTTPS URL and `OPN_ALIAS_NAME` to the forwarded-port firewall alias. Enter the downloaded `key` and `secret` as `OPN_API_KEY` and `OPN_API_SECRET`.
+5. For a private CA, configure trust before connecting. [Integration TLS configuration](#integration-urls-and-https-upgrades)
+6. Restart qbop with `docker compose restart qbop` so the background job loads the settings. If you changed Compose environment variables, use `docker compose up -d --force-recreate qbop` instead.
+
+#### Replacing an administrator's API key
+
+Create the dedicated account and replace both credentials as above. Check that qbop synchronizes the port. If you use the importer, check the targets in **tools** and verify the next planned import. Remove the old key in **System → Access → Users → ApiKeys** only if no other application uses it.
 
 ### Gluetun
 
-Enable port forwarding for exactly one port in Gluetun. Select `PORT_SOURCE=gluetun`, enter a reachable `GLUETUN_ADDR` and any credentials, configure the downstream integrations, then restart qbop. Use [Gluetun settings](#gluetun-settings) for the same configuration in Compose.
+Enable port forwarding for exactly one port. Set **PORT_SOURCE** to `gluetun` under **Application**, then expand **Gluetun** to set **GLUETUN_ADDR** and the credentials. Configure the downstream integrations and restart qbop.
 
-Allow `GET /v1/portforward` in Gluetun's [control server authentication](https://github.com/qdm12/gluetun-wiki/blob/main/setup/advanced/control-server.md#authentication). An API key takes precedence. Basic auth requires both username and password. With neither configured, Gluetun must explicitly allow unauthenticated access. Invalid URLs or credentials prevent the synchronization job from starting.
+Allow `GET /v1/portforward` in Gluetun's [control server authentication](https://github.com/qdm12/gluetun-wiki/blob/main/setup/advanced/control-server.md#authentication). An API key takes precedence. Basic auth requires both username and password. With neither configured, allow unauthenticated access on Gluetun explicitly.
 
-Gluetun manages the VPN and lease. qbop needs network access to its control API and the enabled downstream integrations. Configure qBittorrent's VPN routing separately.
-
-The API must return an integer `port` from 1 to 65535, such as `{"port":51820}`. If it includes a `ports` array, that array must contain just the same port. On a failed check, qbop retains the last valid state and retries on the next loop.
+Gluetun manages the VPN and lease. qbop needs network access to its control API and enabled downstream integrations. Configure qBittorrent's VPN routing separately. The API must return an integer `port` from 1 to 65535, such as `{"port":51820}`. If the response includes a `ports` array, it must contain just that port.
 
 ### qBittorrent
 
-Save the [qBittorrent connection and authentication settings](#qbittorrent-settings) and restart qbop. qbop updates its listening port to match the selected source.
+Expand **qBittorrent** in **settings**. Save the Web API URL and an API key or login credentials, then restart qbop. qbop updates qBittorrent's listening port to match the selected source. [qBittorrent settings](#qbittorrent-settings)
 
 ## Authentication
 
@@ -246,59 +292,20 @@ An instance without an administrator redirects browser requests to `/setup`. Cre
 
 Set `WEB_AUTH_ENABLED=false` only when another trusted access layer protects the UI. This disables `/setup` and `/account`. [API keys](#api-keys) are still required.
 
-qbop generates the browser session secret in the persistent data volume.
+Under **settings → Browser sessions**, save the idle and maximum-age limits, then restart. Both accept integers from 0 through 2147483647. The idle limit measures time since qualifying activity. The maximum age measures time since sign-in. A value of `0` disables that limit. Both at `0` disable automatic expiration. If both are positive, idle must be at most maximum age. Automatic live updates never extend idle time, and changing the limits cannot revive expired sessions. [Browser session security](docs/security.md#browser-session-security)
 
 ### OpenID Connect
 
-Create the local administrator at `/setup` before signing in with OIDC.
+<a id="provider-setup"></a>
+<a id="identity-linking"></a>
+<a id="sign-out"></a>
+<a id="pocket-id-example"></a>
 
-#### Provider setup
-
-qbop uses standard discovery and Authorization Code flow with PKCE S256, state, nonce, and the `openid email` scopes. Create a confidential provider client and register these exact URLs, using `OIDC_PUBLIC_URL` as the origin:
-
-```text
-Callback URL:        https://qbop.example.com/auth/openid_connect/callback
-Logout callback URL: https://qbop.example.com/logged-out
-```
-
-Generic configuration example:
-
-```yaml
-environment:
-  OIDC_ENABLED: "true"
-  OIDC_ISSUER: "https://id.example.com"
-  OIDC_CLIENT_ID: "qbop-client"
-  OIDC_CLIENT_SECRET: "replace-with-provider-generated-secret"
-  OIDC_PUBLIC_URL: "https://qbop.example.com"
-  OIDC_AUTO_REDIRECT: "false"
-  LOCAL_LOGIN_ENABLED: "true"
-```
-
-Set `OIDC_PUBLIC_URL` to qbop's external origin; qbop does not infer it from proxy headers. Only loopback development origins may use HTTP. The issuer must use HTTPS and serve its discovery document without redirects.
-
-Discovered authorization, token, userinfo, JWKS, and logout endpoints must use HTTPS; qbop rejects URLs with credentials or fragments. These endpoints may use different HTTPS hosts.
-
-#### Identity linking
-
-The first successful sign-in requires the administrator's email, explicitly marked as verified by the provider. qbop stores only the provider issuer, immutable `sub` subject, and local account ID.
-
-Later sign-ins use the issuer-and-subject link, so email changes at qbop or the provider do not replace the linked identity. A different subject for an already-linked issuer is denied even if its email matches.
+Create the local administrator at `/setup` first. Configure a confidential OIDC client with an HTTPS issuer and register `/auth/openid_connect/callback` and `/logged-out` on the exact public qbop origin. Keep local login enabled while testing sign-in and sign-out. [OIDC setup, identity linking, and Pocket ID example](docs/security.md#openid-connect)
 
 #### Local login and automatic redirect
 
-`OIDC_AUTO_REDIRECT=true` starts CSRF-protected OIDC sign-in automatically when local login is disabled. `LOCAL_LOGIN_ENABLED=true` takes precedence to preserve break-glass access. Error and logged-out pages require deliberate user action.
-
-Set `LOCAL_LOGIN_ENABLED=false` to hide the local password form and reject password-login POSTs. With browser authentication enabled, this requires `OIDC_ENABLED=true`. `/setup`, `/account`, the local password hash, and `bundle exec rake user:reset-password` remain intact.
-
-For break-glass access, set `LOCAL_LOGIN_ENABLED=true`, restart or redeploy qbop, and sign in locally. If invalid OIDC settings prevent startup, fix them or temporarily set `OIDC_ENABLED=false`.
-
-#### Sign-out
-
-OIDC sign-out clears qbop's session and uses the provider's discovered logout endpoint with an `id_token_hint` and the fixed `/logged-out` callback. Without that endpoint, qbop signs out locally but leaves the provider session active.
-
-#### Pocket ID example
-
-In Pocket ID, create a confidential client with Authorization Code flow, PKCE, and the `openid email` scopes. Register the [callback URLs above](#provider-setup), use Pocket ID's discovery issuer as `OIDC_ISSUER`, and enter the client ID and secret in qbop. Keep local login enabled until you've tested identity linking and provider logout.
+With browser authentication enabled, disabling local login requires `OIDC_ENABLED=true`. Set `OIDC_AUTO_REDIRECT=true` to start OIDC automatically when local login is off. For local recovery, set `LOCAL_LOGIN_ENABLED=true` and recreate qbop. If invalid OIDC settings prevent startup, correct them or temporarily disable OIDC. [OIDC recovery and sign-out](docs/security.md#local-login-and-automatic-redirect)
 
 ### Account recovery
 
@@ -320,112 +327,47 @@ The command resets the existing administrator password. Replace `qbop` in the ho
 
 ### API keys
 
-Every API endpoint, including `/api/health`, requires a Bearer API key even with `WEB_AUTH_ENABLED=false`.
+Every API endpoint, including `/api/health`, requires a Bearer API key even with `WEB_AUTH_ENABLED=false`. A missing, invalid or revoked key receives `401`. A valid key without the required permission receives `403`.
 
-To configure an API client:
+| Scope | Access |
+| :--- | :--- |
+| `read` (default for new keys) | Stats, health, notifications, About, logs, history and public IP lookup |
+| `wireguard` | WireGuard target discovery, configuration import and public-key derivation |
+| `both` | Read and WireGuard access |
 
-1. Open `/api-keys` from the web UI.
-2. Create a named key and copy the complete `qbop_...` value. qbop shows it once.
-3. Send it in the `Authorization` header.
+In **about**, follow **create and manage api keys** to `/api-keys`. Create a named key, select its scope, and copy the full `qbop_...` value when it appears. Send it as `Authorization: Bearer qbop_...`. When rotating, verify the replacement before revoking the previous key. Protect `/api-keys` with your external access layer if browser authentication is disabled.
 
-   ```http
-   Authorization: Bearer qbop_xxxxxxxxx
-   ```
-
-4. When rotating a key, verify the replacement before revoking the old one.
-
-If you disable browser authentication, protect `/api-keys` and the rest of the UI with your external access layer.
+Existing keys migrate to `both` and retain their tokens. To narrow access, rotate to a scoped key. Older versions of qbop do not enforce scopes.
 
 ## ProtonVPN WireGuard importer
 
-Use `/tools` to import a ProtonVPN `.conf` file when rotating an existing OPNsense WireGuard instance and peer.
+Open **tools** at `/tools` to import a ProtonVPN `.conf` file when rotating an existing OPNsense WireGuard instance and peer.
 
 ### Before importing
 
 - Generate the ProtonVPN configuration as described in [Integration setup](#protonvpn-and-opnsense).
 - Both the selected instance and peer must be enabled and dedicated to each other, with no other peer or instance associations.
-- The configured OPNsense API key needs the **VPN: WireGuard: Configuration** privilege in addition to the permissions used by the firewall-alias integration.
+- Grant the dedicated user the WireGuard configuration privilege. Add the alias edit privilege if you also synchronize ports. [OPNsense API permissions](#opnsense-api-permissions)
 
-Select the associated instance and peer, then upload or paste the configuration. qbop does not log, persist, or return uploaded and pasted configurations.
+Select the associated instance and peer, then upload or paste a configuration of at most 16 KiB. The bundled Puma server rejects request bodies over 128 KiB with `413`. This server-wide limit includes JSON encoding and multipart overhead. Send private configuration and keys in request bodies. qbop does not log or return them.
 
 ### What changes and what is preserved
 
-qbop updates Proton WireGuard credentials, tunnel addresses within the adopted tunnel's existing address-family policy, and the peer endpoint/AllowedIPs. OPNsense-local DNS, gateway, routing behavior, firewall rules, NAT, and interface assignments are preserved, as is the peer's existing instance association.
-
-You can optionally rename the peer using a validated name derived from Proton's server identifier comment: for example, `# US-IL#661` becomes `Proton_US-IL661`. Without that option, the existing peer name is preserved exactly.
+qbop updates Proton-managed tunnel fields and keeps OPNsense-local routing, firewall, NAT, interface settings, and instance/peer associations. [Preserved settings and peer naming](docs/wireguard.md#what-changes-and-what-is-preserved)
 
 ### Import sequence and rollback
 
-The import waits for each OPNsense apply and reports the result. A lock in the data volume prevents overlapping imports. Competing requests receive a conflict response.
-
-During an import, qbop:
-
-1. Disables the instance and applies that state.
-2. Verifies that its interface is absent from OPNsense's WireGuard runtime state.
-3. Updates the peer first and the instance second.
-4. Applies the new configuration while the instance remains disabled.
-5. Re-enables the instance and applies again.
-6. Verifies that the runtime instance and peer use the imported public keys, without requiring a fresh handshake.
-
-If an import fails after changes begin, qbop tries to restore the peer and instance configuration while the instance is disabled. It reapplies the original enabled state, verifies the previous runtime keys, and reports any incomplete rollback.
+Back up the OPNsense configuration first. qbop attempts rollback after an import fails, but a forced shutdown or concurrent firewall edit can require manual recovery. [Import sequence and recovery limits](docs/wireguard.md#import-sequence-and-rollback)
 
 ## API
 
-Open `/api-docs` for endpoint descriptions, examples, and status codes. Create an [API key](#api-keys) before sending requests. Logs and history accept the web UI's [query parameters](#query-parameters).
+Open **api docs** at `/api-docs` for endpoints, examples, and status codes. Use an [API key](#api-keys). `/api/health` returns `503` while enabled integrations lack fresh reconciliation for the current forwarded port. The [readiness guide](docs/architecture.md#api-readiness-and-running-settings) covers worker states and pending-restart fields.
 
-`/api/stats` and `/api/health` return the running `port_source`. If the configured source or integration skip flags differ, they also return `configured_port_source` and `restart_required: true`. Other pending settings, such as `LOOP_FREQ` or credentials, are outside that check. The legacy `protonvpn` and `records.longest_time_on_same_port.proton` fields represent the running source. History entries identify their own source.
+Use `POST /api/tools/pubkey` with `{"private_key":"…"}` in the JSON body and a key scoped to `wireguard` or `both`. The former GET endpoint has been removed. For an import, fetch the targets first and send their `destination_revision` with the request.
 
-`/api/health` returns `503` if an enabled service lacks a successful check within the last three loop intervals. Skipped integrations are excluded. Recent checks can still count as healthy briefly after job initialization fails.
+### Query parameters
 
-`/api/about` retains legacy ENV-derived fields and masks credentials. The browser About page shows configured values.
-
-## Upgrading to v3.6.0
-
-v3.6.0 adds database-backed Settings through migration 010, which qbop applies at startup. Keep your existing Compose configuration and [update qbop](#updating-qbop). You can [move settings into the UI](#moving-from-env-to-settings) when you want to manage them there.
-
-Rolling back migration 010 drops saved settings. An image with migrations up to 009 rejects a database already at 010. For a downgrade, use the older image with a compatible pre-upgrade data backup and Compose configuration.
-
-## Upgrading from qbop 2.x to 3.0
-
-qbop 3.0 enables browser login by default and replaces inbound API Basic Auth with Bearer keys.
-
-1. Back up the data volume and Compose configuration and remove obsolete `BASIC_AUTH_*` variables. If another trusted access layer protects the UI, you can set `WEB_AUTH_ENABLED=false` before starting qbop.
-2. [Update qbop](#updating-qbop). Startup applies the migrations. With browser authentication enabled, create the administrator at `/setup`.
-3. Create an [API key](#api-keys) and update every client and health check to send `Authorization: Bearer qbop_...`, even when browser authentication is disabled.
-4. Verify the web UI, history, integrations, and authenticated API.
-
-<a id="usage"></a>
-
-## Operational details and troubleshooting
-
-Downgrading across migrations 008 or 009 removes port-source history metadata or saved OPNsense pending-apply state. Restore a pre-upgrade backup when downgrading.
-
-### History and synchronization status
-
-History keeps the last 500 forwarded-port transitions across sources. Migration labels existing history `proton`, and Gluetun uses a separate source record. New installations record the initial assignment. Upgraded installations add entries from the next change.
-
-Stats and history show downstream synchronization status for OPNsense and qBittorrent:
-
-| Status | Meaning |
-| :--- | :--- |
-| `pending` | Synchronization has not completed. |
-| `synced` | The integration is synchronized with the forwarded port. |
-| `error` | The most recent synchronization write failed; check the logs for the detailed reason. |
-| `skipped` | The integration was skipped. |
-
-The status panel shows OPNsense as `pending` whenever persisted apply work remains, including during port-source outages. History continues to show each transition's recorded result.
-
-### Live web updates
-
-Stats, history, and logs update automatically and keep your pagination and log display choices. Reconnecting fetches the latest state. An expired browser session redirects to login on the next update. Forms and direct page loads also work without JavaScript.
-
-Reload About for current uptime.
-
-### Query Parameters
-
-Query parameters are per-request overrides and do not change saved settings or environment variables.
-
-Examples:
+Logs and history accept per-request overrides in the UI and API.
 
 - `/logs?lines=500&direction=desc`
 - `/history?page=2&per_page=50`
@@ -452,35 +394,41 @@ Applies to `/history` and `/api/history`.
 
 Invalid pagination values use the defaults above.
 
+<a id="usage"></a>
+<a id="operational-details-and-troubleshooting"></a>
+
+## Troubleshooting
+
+- **Gluetun worker reports `configuration_error`.** Check for an invalid control API URL, incomplete Basic credentials, or malformed credential values. Correct the settings and restart. If qbop asks you to confirm the destination, activate it in Settings first. The web UI remains available.
+- **Gluetun fails during a poll.** For HTTP 401 or 403, check the credentials and endpoint permissions. For connection or TLS errors, check network reachability and trust. For an invalid response, check that Gluetun returns one forwarded port. qbop keeps the last valid port in its statistics and retries on the next loop.
+- **OPNsense shows a red indicator.** Follow the status message and check **logs** for details. The dashboard's **alias port** is the last observed saved value. A successful apply means OPNsense acknowledged reconfiguration and the saved alias matched on readback. The running firewall port is unknown. [Status and recovery details](docs/architecture.md#history-and-synchronization-status)
+- **Sign-in or live updates fail behind a proxy.** Check the public origin, forwarded headers, and streaming of `/events`. [Browser security and reverse proxies](docs/security.md#browser-security-and-reverse-proxies)
+
 ### Logging
 
-With `LOG_TO_STDOUT=true`, new entries go to container stdout, so `/logs` continues to show only the existing `log/qbop.log` contents. File changes made outside qbop do not publish notifications.
+Use **logs** at `/logs` for file output. With `LOG_TO_STDOUT=true`, read new synchronization entries with `docker compose logs qbop`. The browser continues showing the existing `log/qbop.log` contents.
 
-### Reverse proxies and live connections
+Each polling iteration starts with a numbered separator such as `---------- Proton poll #12 ----------` or `---------- Gluetun poll #12 ----------`. The counter resets when qbop restarts. Gluetun checks downstream integrations in the same loop. Proton renews separately, so OPNsense or qBittorrent messages can appear after a later separator. Match the `[Proton poll #12]` prefix back to the originating source poll.
 
-Reverse proxies should allow streaming `/events`, disable response buffering/caching there, and use a read timeout longer than the 15-second heartbeat interval. qbop sends `X-Accel-Buffering: no` and `Cache-Control: no-cache`; HTML partials use `no-store`.
+<a id="architecture-and-implementation"></a>
+<a id="upgrading-to-v360"></a>
+<a id="upgrading-from-qbop-2x-to-30"></a>
+<a id="history-and-synchronization-status"></a>
+<a id="opnsense-recovery"></a>
+<a id="live-web-updates"></a>
+<a id="browser-security-and-reverse-proxies"></a>
+<a id="reverse-proxies-and-live-connections"></a>
+<a id="server-rendered-live-updates"></a>
+<a id="server-process-and-event-limits"></a>
 
-The default server allows eight live browser connections. Additional connections retry automatically. See [Server process and event limits](#server-process-and-event-limits) for custom Puma configurations.
+## Additional documentation
 
-## Architecture and implementation
-
-### Server-rendered live updates
-
-The UI uses locally served HTMX 2 and its SSE extension. Each live page opens one `/events` connection using the same browser authentication as normal navigation. Events contain only notification names; authenticated HTML partials read the current database or log file:
-
-```text
-job -> committed model change / log write -> publish event -> SSE -> HTMX GET -> server-rendered partial
-```
-
-Live logs use the centralized file logger. During bursts, the browser debounces log refreshes until 500ms after the last event; reconnect refreshes remain immediate.
-
-### Server process and event limits
-
-Run one Puma process with SuckerPunch because live events and synchronization state are process-local. The included `config/puma.rb` allows 16 request threads and eight live browser connections. Keep more request threads than the subscriber limit when customizing Puma.
-
-Duplicate pending events coalesce, and publishers never write to browser sockets. Healthy SSE connections stay open, with a heartbeat every 15 seconds. Disconnects release subscriptions.
-
-Puma shutdown waits at most five seconds for requests before terminating them.
+- [Architecture and synchronization](docs/architecture.md) covers worker coordination, SQLite, OPNsense reconciliation, live updates, and shutdown.
+- [Security and reverse proxies](docs/security.md) covers browser policy, sessions, credentials, TLS, and OIDC.
+- [Upgrading and recovery](docs/upgrading.md) covers [v3.6.0](docs/upgrading.md#upgrading-to-v360), [2.x to 3.0](docs/upgrading.md#upgrading-from-qbop-2x-to-30), and settings recovery.
+- [WireGuard import and recovery](docs/wireguard.md) covers the apply sequence and rollback.
+- [Planned v4.0.0 release notes](docs/releases/v4.0.0.md) cover breaking changes and the upgrade checklist from v3.7.3.
+- [Vendored frontend assets](docs/frontend-assets.md), [image publishing](docs/image-publishing.md), and [native AMD64 smoke test](docs/native-amd64-smoke.md) cover maintainer procedures.
 
 ## License
 

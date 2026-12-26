@@ -1,3 +1,4 @@
+require_relative 'integration_error'
 require 'base64'
 require 'ipaddr'
 
@@ -18,17 +19,44 @@ module Service
       'Peer' => %w[PublicKey AllowedIPs Endpoint]
     }.freeze
 
-    class ImportError < StandardError; end
+    class ImportError < IntegrationError; end
+
+    def self.valid_key?(value)
+      return false unless value.is_a?(String)
+
+      decoded = Base64.strict_decode64(value)
+      decoded.bytesize == 32 && Base64.strict_encode64(decoded) == value
+    rescue ArgumentError
+      false
+    end
+
+    def self.valid_endpoint_address?(address)
+      return true if address.match?(/\A[0-9A-Fa-f:.]+\z/) && valid_ip_network?(address)
+
+      hostname = address.delete_suffix('.')
+      return false if hostname.empty? || hostname.bytesize > 253
+
+      hostname.split('.', -1).all? do |label|
+        label.match?(/\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\z/)
+      end
+    end
+
+    def self.valid_ip_network?(value)
+      IPAddr.new(value)
+      true
+    rescue IPAddr::InvalidAddressError
+      false
+    end
 
     def self.peer_name_for(server_identifier)
       identifier = server_identifier.to_s
       error = 'unable to rename peer because a proton server identifier was not found in the configuration.'
-      raise ImportError, error unless identifier.match?(PROTON_SERVER_IDENTIFIER)
+      raise ImportError.safe(error) unless identifier.match?(PROTON_SERVER_IDENTIFIER)
 
       prefix, _separator, number = identifier.rpartition('#')
       peer_name = "Proton_#{prefix}#{number}"
       error = 'unable to rename peer because the generated name is not valid for opnsense.'
-      raise ImportError, error unless peer_name.match?(OPNSENSE_PEER_NAME)
+      raise ImportError.safe(error) unless peer_name.match?(OPNSENSE_PEER_NAME)
 
       peer_name
     end
@@ -49,10 +77,14 @@ module Service
     private
 
     def validate_config_text(config_text)
-      config = config_text.to_s.dup.force_encoding(Encoding::UTF_8)
-      raise ImportError, 'configuration must be valid UTF-8 text' unless config.valid_encoding?
-      raise ImportError, 'paste or upload a protonvpn wireguard configuration' if config.strip.empty?
-      raise ImportError, "configuration exceeds #{MAX_CONFIG_BYTES} bytes" if config.bytesize > MAX_CONFIG_BYTES
+      raise ImportError.safe('paste or upload a protonvpn wireguard configuration') unless config_text.is_a?(String)
+      if config_text.bytesize > MAX_CONFIG_BYTES
+        raise ImportError.safe("configuration exceeds #{MAX_CONFIG_BYTES} bytes")
+      end
+
+      config = config_text.dup.force_encoding(Encoding::UTF_8)
+      raise ImportError.safe('configuration must be valid UTF-8 text') unless config.valid_encoding?
+      raise ImportError.safe('paste or upload a protonvpn wireguard configuration') if config.strip.empty?
 
       config
     end
@@ -97,25 +129,27 @@ module Service
     end
 
     def select_section(section, seen_sections)
-      raise ImportError, "unsupported wireguard section [#{section}]" unless SUPPORTED_SETTINGS.key?(section)
+      raise ImportError.safe('unsupported wireguard section') unless SUPPORTED_SETTINGS.key?(section)
 
       seen_sections[section] += 1
-      raise ImportError, "configuration must contain exactly one [#{section}] section" if seen_sections[section] > 1
+      if seen_sections[section] > 1
+        raise ImportError.safe("configuration must contain exactly one [#{section}] section")
+      end
 
       section
     end
 
     def parse_setting(content, line_number, current_section, sections) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
-      raise ImportError, "setting found before a section on line #{line_number}" unless current_section
+      raise ImportError.safe("setting found before a section on line #{line_number}") unless current_section
 
       key, value = content.split('=', 2)&.map(&:strip)
       unless key && value && !key.empty? && !value.empty?
-        raise ImportError, "invalid wireguard setting on line #{line_number}"
+        raise ImportError.safe("invalid wireguard setting on line #{line_number}")
       end
       unless SUPPORTED_SETTINGS.fetch(current_section).include?(key)
-        raise ImportError, "unsupported #{current_section} setting #{key}"
+        raise ImportError.safe("unsupported #{current_section} setting on line #{line_number}")
       end
-      raise ImportError, "duplicate #{current_section} setting #{key}" if sections[current_section].key?(key)
+      raise ImportError.safe("duplicate #{current_section} setting #{key}") if sections[current_section].key?(key)
 
       sections[current_section][key] = value
     end
@@ -125,18 +159,18 @@ module Service
         settings.each do |setting|
           next if sections.fetch(section).key?(setting)
 
-          raise ImportError, "missing #{setting} in [#{section}]"
+          raise ImportError.safe("missing #{setting} in [#{section}]")
         end
       end
     end
 
     def validate_port_forwarding(metadata)
       if metadata[:moderate_nat] && metadata[:moderate_nat] != 'off'
-        raise ImportError, 'Moderate NAT is incompatible with protonvpn port forwarding'
+        raise ImportError.safe('Moderate NAT is incompatible with protonvpn port forwarding')
       end
       return if metadata[:nat_pmp] == 'on'
 
-      raise ImportError, 'NAT-PMP (Port Forwarding) must be enabled in the protonvpn configuration'
+      raise ImportError.safe('NAT-PMP (Port Forwarding) must be enabled in the protonvpn configuration')
     end
 
     def build_import(sections, metadata) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
@@ -167,75 +201,49 @@ module Service
     end
 
     def validate_key(value, label)
-      decoded = Base64.strict_decode64(value)
-      valid = decoded.bytesize == 32 && Base64.strict_encode64(decoded) == value
-      raise ImportError, "#{label} is not a valid wireguard key" unless valid
+      raise ImportError.safe("#{label} is not a valid wireguard key") unless self.class.valid_key?(value)
 
       value
-    rescue ArgumentError, TypeError
-      raise ImportError, "#{label} is not a valid wireguard key"
     end
 
     def derive_public_key(private_key)
       public_key = @helpers.generate_wg_public_key(private_key)
       validate_key(public_key, 'Derived public key')
     rescue ImportError
-      raise ImportError, 'could not derive a public key from the Interface private key'
+      raise ImportError.safe('could not derive a public key from the Interface private key'), cause: nil
     end
 
     def validate_network_list(value, label)
       validate_list(value, label) do |item|
-        item.include?('/') && valid_ip_network?(item)
+        item.include?('/') && self.class.valid_ip_network?(item)
       end
     end
 
     def validate_list(value, label, &validator)
       items = value.split(',').map(&:strip)
-      raise ImportError, "#{label} is invalid" if items.empty? || items.any?(&:empty?)
-      raise ImportError, "#{label} is invalid" unless items.all?(&validator)
+      raise ImportError.safe("#{label} is invalid") if items.empty? || items.any?(&:empty?)
+      raise ImportError.safe("#{label} is invalid") unless items.all?(&validator)
 
       items
     end
 
-    def valid_ip_network?(value)
-      IPAddr.new(value)
-      true
-    rescue IPAddr::InvalidAddressError
-      false
-    end
-
     def validate_endpoint(value)
       match = value.match(/\A\[([^\]]+)\]:(\d+)\z/) || value.match(/\A([^:]+):(\d+)\z/)
-      raise ImportError, 'Peer endpoint must include an address and port' unless match
+      raise ImportError.safe('Peer endpoint must include an address and port') unless match
 
       address = match[1]
       port = validate_port(match[2])
-      raise ImportError, 'Peer endpoint address is invalid' unless valid_endpoint_address?(address)
+      raise ImportError.safe('Peer endpoint address is invalid') unless self.class.valid_endpoint_address?(address)
 
       [address, port]
     end
 
-    def valid_endpoint_address?(address)
-      return true if valid_ip_address?(address)
-
-      hostname = address.delete_suffix('.')
-      return false if hostname.empty? || hostname.length > 253
-
-      hostname.split('.').all? do |label|
-        label.match?(/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/i)
-      end
-    end
-
-    def valid_ip_address?(value)
-      !value.include?('/') && valid_ip_network?(value)
-    end
-
     def validate_port(value)
       string = value.to_s
-      raise ImportError, 'Endpoint port is invalid' unless string.match?(/\A\d+\z/)
+      raise ImportError.safe('Endpoint port is invalid') unless string.match?(/\A\d+\z/)
 
       port = string.to_i
-      raise ImportError, 'Endpoint port is invalid' unless port.between?(1, 65_535)
+      raise ImportError.safe('Endpoint port is invalid') unless port.between?(1, 65_535)
 
       port
     end

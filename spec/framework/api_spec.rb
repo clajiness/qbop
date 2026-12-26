@@ -3,6 +3,7 @@ Bundler.require(:default)
 
 require 'base64'
 require 'rack/mock'
+require 'tempfile'
 require_relative '../support/database_helper'
 require_relative '../support/settings_secret_helper'
 require_relative '../../service/helpers'
@@ -12,8 +13,16 @@ require_relative '../../framework/api'
 SpecDatabase.reset!
 
 RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
+  let(:synchronization_health) { Service::SynchronizationHealth.new }
+
   def app
     described_class
+  end
+
+  def record_fresh_checks(port = 12_345, targets: %i[opnsense qbit])
+    synchronization_health.worker = :running
+    synchronization_health.observed(port, at: Framework::Lifecycle.clock)
+    targets.each { |target| synchronization_health.reconciled(target, port) }
   end
 
   def response_json(response)
@@ -26,6 +35,9 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   def api_post(path, body, token: @api_token, scheme: 'Bearer')
+    if path == '/api/tools/wireguard-import' && body.key?(:config)
+      body = { destination_revision: Service::Settings.new.integration_revision(:opnsense_interface_addr) }.merge(body)
+    end
     headers = token ? { 'HTTP_AUTHORIZATION' => "#{scheme} #{token}" } : {}
     Rack::MockRequest.new(app).post(
       path,
@@ -48,6 +60,8 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
 
   before do
     SpecDatabase.reset!
+    stub_const('Service::SynchronizationHealth::INSTANCE', synchronization_health)
+    record_fresh_checks
     %w[proton opnsense qbit].each do |name|
       source = Source.create(name: name)
       Stat.create(
@@ -58,7 +72,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
         updated_at: Time.now
       )
     end
-    issued_key = ApiKey.issue('api spec')
+    issued_key = ApiKey.issue('api spec', scope: 'both')
     @api_key = issued_key.api_key
     @api_token = issued_key.token
   end
@@ -91,22 +105,22 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       expect(response_json(response)['env_variables']).to include(
         'gluetun_api_key' => '***', 'gluetun_user' => '***', 'gluetun_pass' => '***',
         'opn_api_key' => '***', 'opn_api_secret' => '***', 'qbit_api_key' => '***', 'qbit_pass' => '***',
-        'qbit_user' => nil
+        'qbit_user' => '***'
       )
       forbidden = values.values + Setting.select_map(:value) + [File.read(key_path)]
       expect(response.body).not_to include(*forbidden, 'enc:v1:', 'environment_override', '"secret"')
     end
 
-    it 'retains the historical raw ENV username field without revealing a DB username' do
+    it 'masks the username including blank ENV values and database overrides' do
       settings.set(:qbit_user, 'database-private-username')
       ENV['QBIT_USER'] = 'legacy-visible-env-user'
 
       response = api_get('/api/about')
 
-      expect(response_json(response)['env_variables']['qbit_user']).to eq('legacy-visible-env-user')
-      expect(response.body).not_to include('database-private-username')
+      expect(response_json(response)['env_variables']['qbit_user']).to eq('***')
+      expect(response.body).not_to include('database-private-username', 'legacy-visible-env-user')
       ENV['QBIT_USER'] = ''
-      expect(response_json(api_get('/api/about'))['env_variables']['qbit_user']).to eq('')
+      expect(response_json(api_get('/api/about'))['env_variables']['qbit_user']).to eq('***')
     end
 
     context 'diagnostics with unreadable credentials' do # rubocop:disable Metrics/BlockLength
@@ -176,8 +190,8 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       'log_lines' => nil, 'log_reverse' => false, 'log_to_stdout' => false,
       'gluetun_addr' => 'https://gluetun/control/', 'gluetun_ssl_verify' => true,
       'opn_skip' => false, 'opn_interface_addr' => nil, 'opn_alias_name' => 'stored_alias',
-      'opn_proton_alias_name' => nil, 'opn_ssl_verify' => false,
-      'qbit_skip' => false, 'qbit_addr' => nil, 'qbit_ssl_verify' => false,
+      'opn_proton_alias_name' => nil, 'opn_ssl_verify' => true,
+      'qbit_skip' => false, 'qbit_addr' => nil, 'qbit_ssl_verify' => true,
       'gluetun_api_key' => '***', 'gluetun_user' => '***', 'gluetun_pass' => '***',
       'opn_api_key' => '***', 'opn_api_secret' => '***', 'qbit_api_key' => '***', 'qbit_pass' => '***'
     )
@@ -188,11 +202,11 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   it 'preserves unset ENV representations and historically effective defaults without creating settings rows' do
     expect(response_json(api_get('/api/about'))['env_variables']).to include(
       'ui_mode' => nil, 'required_attempts' => nil, 'log_lines' => nil,
-      'opn_skip' => false, 'opn_interface_addr' => nil, 'opn_ssl_verify' => false,
-      'qbit_skip' => false, 'qbit_addr' => nil, 'qbit_ssl_verify' => false,
+      'opn_skip' => false, 'opn_interface_addr' => nil, 'opn_ssl_verify' => true,
+      'qbit_skip' => false, 'qbit_addr' => nil, 'qbit_ssl_verify' => true,
       'log_reverse' => false, 'log_to_stdout' => false, 'opn_alias_name' => nil, 'opn_proton_alias_name' => nil,
       'loop_freq' => 45, 'proton_gateway' => '10.2.0.1', 'port_source' => 'proton',
-      'gluetun_addr' => 'http://gluetun:8000', 'gluetun_ssl_verify' => false
+      'gluetun_addr' => 'http://gluetun:8000', 'gluetun_ssl_verify' => true
     )
     expect(Setting.count).to eq(0)
   end
@@ -201,7 +215,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     ENV.update('UI_MODE' => 'LiGhT', 'REQUIRED_ATTEMPTS' => '5abc', 'LOG_LINES' => '7000abc',
                'LOG_REVERSE' => 'TRUE', 'LOG_TO_STDOUT' => ' true ', 'OPN_SKIP' => 'TRUE',
                'OPN_INTERFACE_ADDR' => 'https://legacy-firewall/proxy/', 'OPN_SSL_VERIFY' => 'TRUE',
-               'QBIT_SKIP' => 'false', 'QBIT_ADDR' => 'http://legacy-qbit:8080/qbit/', 'QBIT_SSL_VERIFY' => ' true ')
+               'QBIT_SKIP' => 'false', 'QBIT_ADDR' => 'http://legacy-qbit:8080/qbit/', 'QBIT_SSL_VERIFY' => ' FaLsE ')
 
     expect(response_json(api_get('/api/about'))['env_variables']).to include(
       'ui_mode' => 'LiGhT', 'required_attempts' => '5abc', 'log_lines' => '7000abc',
@@ -220,8 +234,8 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       expect(response_json(api_get('/api/about'))['env_variables']).to include(
         'ui_mode' => blank, 'required_attempts' => blank, 'log_lines' => blank,
         'log_reverse' => false, 'log_to_stdout' => false, 'opn_skip' => false,
-        'opn_interface_addr' => blank, 'opn_ssl_verify' => false, 'qbit_skip' => false,
-        'qbit_addr' => blank, 'qbit_ssl_verify' => false
+        'opn_interface_addr' => blank, 'opn_ssl_verify' => true, 'qbit_skip' => false,
+        'qbit_addr' => blank, 'qbit_ssl_verify' => true
       )
       expect(Setting.count).to eq(0)
     end
@@ -234,6 +248,18 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
           opn_api_key opn_api_secret opn_alias_name opn_proton_alias_name opn_ssl_verify qbit_skip qbit_addr
           qbit_api_key qbit_user qbit_pass qbit_ssl_verify]
     )
+  end
+
+  it 'reports configured TLS flags and no running HTTPS mode without a worker client' do
+    Service::Settings.new.set(:qbit_ssl_verify, false)
+    body = response_json(api_get('/api/about'))
+
+    expect(body['tls_verification']).to eq(
+      'gluetun_ssl_verify' => { 'configured' => true, 'running' => nil },
+      'opn_ssl_verify' => { 'configured' => true, 'running' => nil },
+      'qbit_ssl_verify' => { 'configured' => false, 'running' => nil }
+    )
+    expect(body.dig('env_variables', 'qbit_ssl_verify')).to be(false)
   end
 
   it 'uses the stored alias when both ENV aliases are blank while retaining the raw legacy API field' do
@@ -249,7 +275,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     settings = Service::Settings.new
     settings.set(:opnsense_skip, true)
     settings.set(:qbit_skip, true)
-    %w[opnsense qbit].each { |name| Source[name: name].stat.update(last_checked: Time.now - 10_000) }
+    synchronization_health.invalidate(:qbit)
 
     response = api_get('/api/health')
     expect(response.status).to eq(200)
@@ -262,7 +288,10 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'uses normalized configured frequency before synchronization initialization without capturing it' do
+    SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     DB[:stats].update(last_checked: Time.now - 20)
+    synchronization_health.observed(12_345, at: Framework::Lifecycle.clock - 20)
     ENV['LOOP_FREQ'] = 'invalid'
     expect(api_get('/api/health').status).to eq(200)
     expect(response_json(api_get('/api/stats'))['stats'].values).to all(include('connected' => true))
@@ -290,6 +319,8 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'requires the same valid Bearer credential for every API endpoint' do
+    SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     missing = api_get('/api/stats', token: nil)
     invalid = api_get('/api/stats', token: "#{ApiKey::TOKEN_PREFIX}#{'0' * 64}")
     basic = api_get('/api/stats', token: @api_token, scheme: 'Basic')
@@ -303,7 +334,58 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(api_get('/api/health').status).to eq(200)
   end
 
+  context 'route permissions' do # rubocop:disable Metrics/BlockLength
+    {
+      'read' => %w[stats health notifications about logs history tools/public-ip].map { |path| [:get, "/api/#{path}"] },
+      'wireguard' => [[:get, '/api/tools/wireguard-targets'],
+                      [:post, '/api/tools/wireguard-import'], [:post, '/api/tools/pubkey']]
+    }.each do |permission, routes|
+      routes.each do |method, path|
+        it "requires #{permission} permission for #{method.upcase} #{path}" do
+          ENV['OPN_SKIP'] = 'true'
+          expect(Service::Opnsense).not_to receive(:new)
+          expect_any_instance_of(Service::Helpers).not_to receive(:generate_wg_public_key)
+          tokens = ApiKey::SCOPES.each_key.to_h { |scope| [scope, ApiKey.issue(scope, scope: scope).token] }
+          revoked = ApiKey.issue('revoked', scope: 'both')
+          revoked.api_key.delete
+          status = { '/api/tools/wireguard-targets' => 503, '/api/tools/wireguard-import' => 503,
+                     '/api/tools/pubkey' => 422 }.fetch(path, 200)
+
+          aggregate_failures do
+            tokens.each do |scope, token|
+              expected = [permission, 'both'].include?(scope) ? status : 403
+              expect(scoped_request(method, path, token).status).to eq(expected), "#{scope} scope"
+            end
+            [nil, 'invalid', revoked.token].each do |token|
+              response = scoped_request(method, path, token)
+              expect(response.status).to eq(401)
+              expect(response['www-authenticate']).to eq('Bearer realm="qbop"')
+            end
+          end
+        end
+      end
+    end
+
+    def scoped_request(method, path, token)
+      method == :get ? api_get(path, token: token) : api_post(path, {}, token: token)
+    end
+
+    it 'applies the GET permission to automatic HEAD requests' do
+      SpecDatabase.observe_opnsense_status!
+      record_fresh_checks
+      read = ApiKey.issue('status').token
+      wireguard = ApiKey.issue('operator', scope: 'wireguard').token
+      client = Rack::MockRequest.new(app)
+
+      expect(client.head('/api/health', 'HTTP_AUTHORIZATION' => "Bearer #{read}").status).to eq(200)
+      expect(client.head('/api/health', 'HTTP_AUTHORIZATION' => "Bearer #{wireguard}").status).to eq(403)
+      expect(client.head('/api/health').status).to eq(401)
+    end
+  end
+
   it 'updates last use only after successful authentication' do
+    SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     expect(api_get('/api/health', token: nil).status).to eq(401)
     expect(api_get('/api/health', token: "#{ApiKey::TOKEN_PREFIX}#{'0' * 64}").status).to eq(401)
     expect(@api_key.refresh.last_used_at).to be_nil
@@ -346,7 +428,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       'port_source' => 'gluetun', 'health' => include('protonvpn' => 200)
     )
 
-    source.stat.update(last_checked: Time.now - 10_000)
+    synchronization_health.invalidate(:source)
     response = api_get('/api/health')
     expect(response.status).to eq(503)
     expect(response_json(response).dig('health', 'protonvpn')).to eq(503)
@@ -376,8 +458,9 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       opnsense_skipped: false, qbit_skipped: false
     )
     PortTransition.mark_error('opnsense', 23_456, source_name: 'proton')
-    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target = SpecDatabase.observe_opnsense_status!
     target.set_current_port(34_567)
+    target.observe_opnsense_saved_port(34_567)
     target.set_pending_apply(23_456, [pending.id])
 
     histories = response_json(api_get('/api/history'))['history'].to_h { |row| [row['id'], row] }
@@ -433,24 +516,52 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
   end
 
   it 'returns healthy status when all services checked in recently' do
+    SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     response = api_get('/api/health')
 
     expect(response.status).to eq(200)
     expect(response_json(response)['health'].values).to all(eq(200))
   end
 
-  it 'returns unhealthy status when any service is stale' do
-    DB[:stats].where(source_id: Source[name: 'qbit'].id).update(last_checked: Time.now - 10_000)
+  it 'returns 503 for a stopped worker even when the persisted check timestamps are fresh' do
+    synchronization_health.worker = :stopped
+
+    response = api_get('/api/health')
+    expect(response.status).to eq(503)
+    expect(response_json(response)).to include('worker' => 'stopped')
+    expect(response_json(response)['health'].values).to all(eq(503))
+  end
+
+  it 'expires the Proton lease independently of wall time and a long configured frequency' do
+    ENV['LOOP_FREQ'] = '600'
+    now = Framework::Lifecycle.clock
+    allow(Framework::Lifecycle).to receive(:clock).and_return(now + 61)
+
+    response = api_get('/api/health')
+    expect(response.status).to eq(503)
+    expect(response_json(response)).to include('worker' => 'running')
+    expect(response_json(response).dig('health', 'protonvpn')).to eq(503)
+  end
+
+  it 'returns unhealthy status when a target check expires while the source stays fresh' do
+    SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
+    now = Framework::Lifecycle.clock + 136
+    allow(Framework::Lifecycle).to receive(:clock).and_return(now)
+    record_fresh_checks(targets: [:opnsense])
 
     response = api_get('/api/health')
 
     expect(response.status).to eq(503)
-    expect(response_json(response).dig('health', 'qbit')).to eq(503)
+    expect(response_json(response)['health']).to eq('protonvpn' => 200, 'opnsense' => 200, 'qbit' => 503)
   end
 
   it 'ignores skipped services for health status' do
+    SpecDatabase.observe_opnsense_status!
+    record_fresh_checks
     ENV['QBIT_SKIP'] = 'true'
-    DB[:stats].where(source_id: Source[name: 'qbit'].id).update(last_checked: Time.now - 10_000)
+    synchronization_health.invalidate(:qbit)
 
     response = api_get('/api/health')
 
@@ -476,13 +587,13 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(response_json(response)['notifications']).to include('info' => 'v2.7.0', 'active' => true)
   end
 
-  it 'keeps the deprecated GET public key endpoint functional' do
-    ENV['OPN_SKIP'] = 'true'
-    allow_any_instance_of(Service::Helpers).to receive(:generate_wg_public_key).and_return('public-key')
+  it 'rejects the retired GET public key method without processing query material' do
+    expect_any_instance_of(Service::Helpers).not_to receive(:generate_wg_public_key)
+    response = api_get('/api/tools/pubkey?private-key=synthetic-deprecated-secret')
 
-    response = api_get('/api/tools/pubkey?private-key=private-key')
-
-    expect(response_json(response)['public_key']).to eq('public-key')
+    expect(response.status).to eq(405)
+    expect(response['allow'].split(', ')).to contain_exactly('OPTIONS', 'POST')
+    expect(response.body).not_to include('synthetic-deprecated-secret')
   end
 
   it 'derives a public key from a private key in the POST JSON body' do
@@ -535,17 +646,51 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     private_key = 'distinctive-query-api-private-key'
     expect_any_instance_of(Service::Helpers).not_to receive(:generate_wg_public_key)
 
-    response = api_post("/api/tools/pubkey?private_key=#{private_key}", {})
+    %w[private_key private-key].each do |parameter|
+      request_body = { private_key: Base64.strict_encode64('a' * 32) }
+      response = api_post("/api/tools/pubkey?#{parameter}=#{private_key}", request_body)
+      expect(response.status).to eq(422)
+      expect(response_json(response)).to eq('error' => 'private_key must be provided in the JSON request body')
+      expect(response.body).not_to include(private_key)
+    end
+  end
+
+  it 'rejects query-string configuration even with body input before looking up a firewall' do
+    expect_any_instance_of(Service::Helpers).not_to receive(:wireguard_config)
+    expect(Service::ProtonWireguard).not_to receive(:new)
+
+    response = api_post('/api/tools/wireguard-import?config=synthetic-query-config', { config: 'body-config' })
 
     expect(response.status).to eq(422)
-    expect(response_json(response)).to eq(
-      'error' => 'private_key must be provided in the JSON request body'
-    )
-    expect(response.body).not_to include(private_key)
+    expect(response_json(response)).to eq('error' => 'config must be provided in the request body')
+  end
+
+  it 'enforces the 16 KiB decoded config limit before creating a rotation client' do
+    expect(Service::ProtonWireguardRotation).not_to receive(:new)
+    config = 'x' * (Service::ProtonWireguard::MAX_CONFIG_BYTES + 1)
+
+    response = api_post('/api/tools/wireguard-import', { config: config })
+
+    expect(response.status).to eq(422)
+    expect(response_json(response)).to eq('error' => 'configuration exceeds 16384 bytes')
+  end
+
+  it 'rejects an import for the former destination before opening a client or parsing the profile' do
+    settings = Service::Settings.new
+    settings.set(:opnsense_interface_addr, 'https://old-firewall.test')
+    revision = settings.integration_revision(:opnsense_interface_addr)
+    settings.set(:opnsense_interface_addr, 'https://new-firewall.test')
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    response = api_post('/api/tools/wireguard-import', { config: 'synthetic-profile', destination_revision: revision })
+
+    expect(response.status).to eq(409)
+    expect(response.body).not_to include('synthetic-profile')
   end
 
   it 'returns selectable OPNsense WireGuard targets' do
-    ENV['OPN_SKIP'] = 'false'
+    ENV.update('OPN_SKIP' => 'false', 'OPN_INTERFACE_ADDR' => 'https://firewall.test')
     targets = {
       instances: [{ uuid: '11111111-1111-4111-8111-111111111111', name: 'proton-instance' }],
       peers: [{ uuid: '22222222-2222-4222-8222-222222222222', name: 'proton-peer' }]
@@ -589,8 +734,32 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(response.body).not_to include('distinctive-skipped-api-private-config-value', 'PrivateKey')
   end
 
+  it 'rejects an API import when OPNsense is disabled before the integration lock is acquired' do
+    settings = Service::Settings.new
+    settings.set(:opnsense_skip, true)
+    revision = settings.integration_revision(:opnsense_interface_addr)
+    settings.delete(:opnsense_skip)
+    helper = allow_any_instance_of(Service::Helpers)
+    helper.to receive(:with_wireguard_config).and_wrap_original do |import, **args, &block|
+      settings.set(:opnsense_skip, true)
+      import.call(**args, &block)
+    end
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    response = api_post('/api/tools/wireguard-import', { config: 'synthetic-config', destination_revision: revision })
+
+    expect(response.status).to eq(503)
+    expect(response_json(response)).to eq('error' => described_class::WIREGUARD_IMPORT_UNAVAILABLE)
+  end
+
   it 'completes a ProtonVPN WireGuard rotation without returning its private values' do # rubocop:disable Metrics/BlockLength
     ENV['OPN_SKIP'] = 'false'
+    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target.select_opnsense_target('active-alias')
+    target.set_pending_apply(23_456, [])
+    target.complete_opnsense_apply(23_456)
+    target.set_pending_apply(34_567, [])
     instance_uuid = '11111111-1111-4111-8111-111111111111'
     peer_uuid = '22222222-2222-4222-8222-222222222222'
     parsed = {
@@ -606,7 +775,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
       instance_uuid: instance_uuid,
       peer_uuid: peer_uuid,
       rename_peer: true
-    ).and_return(instance_name: 'proton-instance', peer_name: 'Proton_US-IL661')
+    ).and_yield.and_return(instance_name: 'proton-instance', peer_name: 'Proton_US-IL661')
 
     response = api_post(
       '/api/tools/wireguard-import',
@@ -623,6 +792,9 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(body['wireguard_import']).to eq(
       'instance_name' => 'proton-instance', 'peer_name' => 'Proton_US-IL661'
     )
+    current = Source[name: 'opnsense']
+    expect(current.opnsense_acknowledged_port).to be_nil
+    expect(current.pending_apply_port).to eq(34_567)
     expect(response.body).not_to include('private-key', 'distinctive-private-config-value', '[Interface]')
   end
 
@@ -651,22 +823,63 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     )
   end
 
-  it 'returns conflict when another WireGuard rotation is in progress' do
-    allow_any_instance_of(Service::ProtonWireguard).to receive(:import).and_return(
-      instance: {}, peer: {}
-    )
-    rotation = instance_double(Service::ProtonWireguardRotation)
-    allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
-    allow(rotation).to receive(:rotate)
-      .and_raise(Service::ProtonWireguardRotation::Busy, 'another rotation is already in progress')
+  it 'does not echo unknown settings or untrusted import errors' do
+    path = '/api/tools/wireguard-import'
+    config = "[Interface]\nPrivateKey = private-key-material\n[Peer]\nPresharedKey = private-preshared-key"
+    response = api_post(path, { config: config })
+    expect(response.status).to eq(422)
+    expect(response_json(response)['error']).to include('unsupported Peer setting on line')
+    expect(response.body).not_to include('private-', 'PresharedKey')
 
-    response = api_post(
-      '/api/tools/wireguard-import',
-      { config: '[Interface]', instance_uuid: 'instance', peer_uuid: 'peer' }
-    )
+    allow_any_instance_of(Service::ProtonWireguard).to receive(:import)
+      .and_raise(Service::ProtonWireguard::ImportError, 'private-exception-message')
+    rejected = api_post(path, { config: config })
+    expect(rejected.status).to eq(422)
+    expect(response_json(rejected)).to eq('error' => 'integration request failed')
+  end
+
+  it 'returns conflict when another WireGuard rotation is in progress' do
+    allow_any_instance_of(Service::ProtonWireguard).to receive(:import).and_return(instance: {}, peer: {})
+    opnsense = instance_double(Service::Opnsense, validate_wireguard_config: nil)
+    allow(Service::Opnsense).to receive(:new).and_return(opnsense)
+    expect(opnsense).not_to receive(:wireguard_instance)
+
+    response = Tempfile.create('qbop-competing-import') do |lock|
+      lock.flock(File::LOCK_EX)
+      stub_const('Service::ProtonWireguardRotation::LOCK_PATH', lock.path)
+      api_post('/api/tools/wireguard-import', {
+                 config: '[Interface]', instance_uuid: '11111111-1111-4111-8111-111111111111',
+                 peer_uuid: '22222222-2222-4222-8222-222222222222'
+               })
+    end
 
     expect(response.status).to eq(409)
-    expect(response_json(response)['error']).to include('another rotation is already in progress')
+    expect(response_json(response)['error']).to include('wireguard rotation is already in progress')
+  end
+
+  it 'returns conflict before parsing an import while background OPNsense work holds the integration lock' do
+    address = :opnsense_interface_addr
+    coordinator = Service::IntegrationSynchronization
+    snapshots = coordinator.capture { {} }
+    ready = Queue.new
+    release = Queue.new
+    background = Thread.new do
+      coordinator.run(address, snapshots) do
+        ready << true
+        release.pop
+      end
+    end
+    Timeout.timeout(3) { ready.pop }
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    response = api_post('/api/tools/wireguard-import', { config: '[Interface]' })
+
+    expect(response.status).to eq(409)
+    expect(response_json(response)['error']).to include('OPNsense is busy')
+  ensure
+    release << true
+    background&.join
   end
 
   it 'returns the rollback outcome when a synchronous WireGuard rotation fails' do
@@ -676,8 +889,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     rotation = instance_double(Service::ProtonWireguardRotation)
     allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
     allow(rotation).to receive(:rotate).and_raise(
-      Service::ProtonWireguardRotation::Error,
-      'OPNsense WireGuard rotation failed: apply failed; rollback completed'
+      Service::ProtonWireguardRotation::Error.safe('rotation failed: apply failed; rollback completed')
     )
 
     response = api_post(
@@ -788,7 +1000,7 @@ RSpec.describe Framework::API do # rubocop:disable Metrics/BlockLength
     expect(body.dig('about', 'schema_version')).to eq('unknown')
     expect(body.dig('env_variables', 'loop_freq')).to eq(45)
     expect(body.dig('env_variables', 'proton_gateway')).to eq('10.2.0.1')
-    expect(body.dig('env_variables', 'opn_ssl_verify')).to eq(false)
+    expect(body.dig('env_variables', 'opn_ssl_verify')).to eq(true)
     expect(body['env_variables'].keys).not_to include(
       'basic_auth_enabled', 'basic_auth_user', 'basic_auth_pass'
     )

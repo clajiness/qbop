@@ -40,6 +40,11 @@ RSpec.describe Service::AccountRecovery do # rubocop:disable Metrics/BlockLength
 
   it 'resets the existing account password through Rodauth without exposing it' do
     create_account
+    sessions = DB[:account_active_session_keys]
+    account_id = DB[:accounts].get(:id)
+    %w[first-synthetic-digest second-synthetic-digest].each do |digest|
+      sessions.insert(account_id: account_id, session_id: digest)
+    end
     input = AccountRecoveryInput.new('emergency replacement password', 'emergency replacement password')
     output = StringIO.new
 
@@ -50,6 +55,7 @@ RSpec.describe Service::AccountRecovery do # rubocop:disable Metrics/BlockLength
     expect(output.string).to eq("password reset successfully\n")
     expect(output.string).not_to include('emergency replacement password')
     expect(DB[:accounts].count).to eq(1)
+    expect(sessions).to be_empty
     expect(password_hash).to start_with('$2')
     expect(password_hash).not_to include('emergency replacement password')
     expect(valid_password?('correct horse battery staple')).to be(false)

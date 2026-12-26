@@ -27,10 +27,9 @@ RSpec.describe 'Qbop settings lifecycle' do # rubocop:disable Metrics/BlockLengt
   before do
     SpecDatabase.reset!
     allow_any_instance_of(Service::Helpers).to receive(:logger_instance).and_return(logger)
-    allow(job).to receive(:sleep)
   end
 
-  it 'retains startup configuration and clients after explicit integration settings writes and deletes' do # rubocop:disable Metrics/BlockLength
+  it 'retains startup configuration but pauses the old destination until restart' do # rubocop:disable Metrics/BlockLength
     ENV.delete('OPN_SKIP')
     ENV.delete('QBIT_SKIP')
     settings = Service::Settings.new
@@ -50,18 +49,18 @@ RSpec.describe 'Qbop settings lifecycle' do # rubocop:disable Metrics/BlockLengt
     settings.set(:opnsense_interface_addr, 'https://other-firewall/')
     settings.set(:qbit_addr, 'http://other-qbit:8080/')
     settings.delete(:loop_freq)
-    stub_request(:get, 'http://gluetun:8000/control/v1/portforward').to_return(body: '{"port":23456}')
+    old_source = stub_request(:get, 'http://gluetun:8000/control/v1/portforward').to_return(body: '{"port":23456}')
 
     2.times { job.send(:run_loop_iteration) }
 
     expect(job.instance_variable_get(:@config)).to eq(original_config)
-    [Service::Gluetun, Service::Opnsense, Service::Qbit].each do |client|
-      expect(client).to have_received(:new).once
-    end
-    expect(Source[name: 'gluetun'].get_current_port).to eq(23_456)
-    expect(logger).to have_received(:info).with('OPNsense check skipped').twice
-    expect(logger).to have_received(:info).with('qBit check skipped').twice
-    expect(job).to have_received(:sleep).with(60).twice
+    expect(Service::Gluetun).to have_received(:new).once
+    expect(Service::Opnsense).not_to have_received(:new)
+    expect(Service::Qbit).not_to have_received(:new)
+    expect(Source[name: 'gluetun'].get_current_port).to eq(0)
+    expect(old_source).not_to have_been_requested
+    expect(logger).to have_received(:error)
+      .with(/configuration error.*GLUETUN_ADDR configuration changed. Restart qbop to resume synchronization/).twice
   end
 
   it 'selects and seeds Gluetun from the database and retains startup settings during later iterations' do
@@ -87,7 +86,41 @@ RSpec.describe 'Qbop settings lifecycle' do # rubocop:disable Metrics/BlockLengt
     expect(job.instance_variable_get(:@port_source)).to be_a(Service::Gluetun)
     expect(Source[name: 'gluetun'].get_current_port).to eq(23_456)
     expect(Source[name: 'proton']).to be_nil
-    expect(job).to have_received(:sleep).with(60).twice
+  end
+
+  %i[qbt_app_preferences qbt_app_set_preferences].each do |operation|
+    it "lets Gluetun settings change during qBittorrent #{operation}" do # rubocop:disable Metrics/BlockLength
+      ENV['QBIT_SKIP'] = 'false'
+      settings = Service::Settings.new
+      settings.set(:port_source, 'gluetun')
+      settings.set(:required_attempts, 1)
+      Service::Seed.new
+      source = stub_request(:get, 'http://gluetun:8000/v1/portforward').to_return(body: '{"port":23456}')
+      ready = Queue.new
+      finish = Queue.new
+      results = { qbt_app_preferences: 12_345, qbt_app_set_preferences: double(status: 200) }
+      qbit = instance_double(Service::Qbit, **results)
+      allow(qbit).to receive(operation) do
+        ready << true
+        finish.pop
+        results.fetch(operation)
+      end
+      allow(Service::Qbit).to receive(:new).and_return(qbit)
+      job.send(:initialize_dependencies)
+      worker = Thread.new { job.send(:run_loop_iteration) }
+      Timeout.timeout(3) { ready.pop }
+
+      Timeout.timeout(3) { settings.set(:gluetun_addr, 'https://replacement.test') }
+      finish << true
+      Timeout.timeout(3) { worker.value }
+      job.send(:run_loop_iteration)
+
+      writes = operation == :qbt_app_set_preferences ? 1 : 0
+      expect(qbit).to have_received(:qbt_app_set_preferences).with(23_456).exactly(writes).times
+      expect(source).to have_been_requested.once
+    ensure
+      worker&.kill&.join
+    end
   end
 
   it 'retains the Proton timeout and gateway from startup even when database settings change' do
@@ -97,10 +130,10 @@ RSpec.describe 'Qbop settings lifecycle' do # rubocop:disable Metrics/BlockLengt
     job.send(:initialize_dependencies)
     Setting.where(name: 'loop_freq').update(value: '120')
     Setting.where(name: 'proton_gateway').update(value: '10.8.0.1')
-    status = instance_double(Process::Status, success?: true)
+    status = instance_double(Process::Status, success?: true, exitstatus: 0)
     %w[udp tcp].each do |protocol|
       allow(Open3).to receive(:capture3)
-        .with('timeout', '55', 'natpmpc', '-a', '1', '0', protocol, '60', '-g', '10.7.0.1')
+        .with('timeout', '5', 'natpmpc', '-a', '1', '0', protocol, '60', '-g', '10.7.0.1')
         .and_return(["Mapped public port 23456 protocol #{protocol.upcase}", '', status])
     end
     expect(Setting).not_to receive(:[])
@@ -109,7 +142,6 @@ RSpec.describe 'Qbop settings lifecycle' do # rubocop:disable Metrics/BlockLengt
 
     expect(Source[name: 'proton'].get_current_port).to eq(23_456)
     expect(Open3).to have_received(:capture3).exactly(4).times
-    expect(job).to have_received(:sleep).with(60).twice
   end
 
   it 'uses an explicit Proton environment selection ahead of a stored Gluetun selection' do

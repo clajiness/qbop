@@ -1,3 +1,5 @@
+require_relative 'integration_http'
+
 module Service
   # Handles interactions with the GitHub API for the Service module.
   class Github
@@ -9,7 +11,7 @@ module Service
 
     def get_most_recent_tag
       response = @conn.get do |req|
-        req.url '/repos/clajiness/qbop/tags'
+        req.url 'repos/clajiness/qbop/tags'
         req.headers['Accept'] = 'application/vnd.github+json'
       end
 
@@ -21,10 +23,7 @@ module Service
     private
 
     def faraday_conn
-      Faraday.new(
-        url: 'https://api.github.com',
-        request: REQUEST_TIMEOUT
-      )
+      IntegrationHttp.connection('https://api.github.com', setting: 'GitHub API address', timeout: REQUEST_TIMEOUT)
     end
   end
 end

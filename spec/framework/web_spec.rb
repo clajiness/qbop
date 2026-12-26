@@ -8,6 +8,8 @@ require_relative '../support/settings_secret_helper'
 require_relative '../../service/helpers'
 require_relative '../../framework/uptime'
 require_relative '../../framework/web'
+require_relative '../../framework/api'
+require_relative '../../framework/cache_policy'
 
 SpecDatabase.reset!
 Framework::Web.set :environment, :test
@@ -15,6 +17,8 @@ Framework::Web.set :run, false
 Framework::Web.set :views, File.expand_path('../../views', __dir__)
 
 RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
+  let(:worker_health) { Service::SynchronizationHealth.new }
+
   def web_request
     @web_request ||= Rack::MockRequest.new(lambda do |env|
       env['qbop.auth_config'] = Framework::AuthenticationConfig.new
@@ -22,8 +26,25 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       rodauth = double('rodauth', scope: scope, logged_in?: false)
       allow(rodauth).to receive(:csrf_tag).and_return('')
       env['rodauth'] = rodauth
-      described_class.call(env)
+      Framework::CachePolicy.new(described_class).call(env)
     end)
+  end
+
+  def api_health
+    token = (@health_token ||= ApiKey.issue('dashboard health', scope: 'read').token)
+    api = Rack::MockRequest.new(Framework::API).get('/api/health', 'HTTP_AUTHORIZATION' => "Bearer #{token}")
+    JSON.parse(api.body).fetch('health')
+  end
+
+  def expect_dashboard_readiness(source, opnsense, qbit, path: '/partials/status')
+    expect(api_health).to eq('protonvpn' => source, 'opnsense' => opnsense, 'qbit' => qbit)
+
+    colors = { 200 => 'green', 503 => 'red', 'skipped' => 'gray' }
+    dashboard = web_request.get(path)
+    indicators = dashboard.body.scan(/class="(green|red|gray)-dot" role="img" aria-label="[^"]+"/).flatten
+    expect(indicators)
+      .to eq([source, opnsense, qbit].map { |check| colors.fetch(check) })
+    dashboard
   end
 
   around do |example| # rubocop:disable Metrics/BlockLength
@@ -61,6 +82,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
 
   before do
     SpecDatabase.reset!
+    stub_const('Service::SynchronizationHealth::INSTANCE', worker_health)
     %w[proton opnsense qbit].each do |name|
       source = Source.create(name: name)
       Stat.create(source_id: source.id, current_port: 12_345, same_port: 60)
@@ -83,14 +105,14 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       expect(response.body).not_to include(*forbidden, 'enc:v1:')
     end
 
-    it 'retains the historical ENV username display without displaying a decrypted DB username' do
+    it 'masks the username even when the environment overrides a database value' do
       settings.set(:qbit_user, 'database-private-username')
       ENV['QBIT_USER'] = 'legacy-visible-env-user'
 
       response = web_request.get('/about')
 
-      expect(response.body).to include('QBIT_USER: legacy-visible-env-user')
-      expect(response.body).not_to include('database-private-username')
+      expect(response.body).to include('QBIT_USER: ***')
+      expect(response.body).not_to include('database-private-username', 'legacy-visible-env-user')
     end
 
     it 'renders About and dynamic log display settings without decrypting broken credentials' do
@@ -137,9 +159,9 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.status).to eq(200)
     expect(response.body).to include('UI_MODE: &lt;em&gt;theme&lt;/em&gt;',
                                      'OPN_PROTON_ALIAS_NAME: &lt;em&gt;alias&lt;/em&gt;',
-                                     'QBIT_USER: &lt;em&gt;username&lt;/em&gt;',
-                                     'OPN_INTERFACE_ADDR: http://firewall/&lt;em&gt;path&lt;/em&gt;',
-                                     'QBIT_ADDR: http://qbit/&lt;em&gt;path&lt;/em&gt;')
+                                     'QBIT_USER: ***',
+                                     'OPN_INTERFACE_ADDR: [invalid URL]',
+                                     'QBIT_ADDR: [invalid URL]')
   end
 
   it 'shows effective stored settings on about and applies the stored UI mode to the layout' do
@@ -169,12 +191,17 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     settings.set(:opnsense_skip, true)
     settings.set(:qbit_skip, true)
 
-    response = web_request.get('/partials/status')
-    expect(response.body).to include('skipped per the OPN_SKIP setting', 'skipped per the QBIT_SKIP setting')
+    disabled_section = lambda do |name|
+      %r{<em>#{name}</em>\s*<span class="gray-dot"[^>]+></span>\s*</h4>\s*<blockquote>\s*disabled\s*</blockquote>}
+    end
+    %w[/ /partials/status].each do |path|
+      response = web_request.get(path)
+      expect(response.body).to match(disabled_section.call('opnsense')).and match(disabled_section.call('qbittorrent'))
+    end
     settings.set(:qbit_skip, false)
     response = web_request.get('/partials/status')
-    expect(response.body).to include('skipped per the OPN_SKIP setting')
-    expect(response.body).not_to include('skipped per the QBIT_SKIP setting')
+    expect(response.body).to match(disabled_section.call('opnsense'))
+    expect(response.body).not_to match(disabled_section.call('qbittorrent'))
   end
 
   it 'uses stored log defaults for the page and live partial' do
@@ -196,12 +223,94 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(web_request.post('/wireguard-import').body).to include(Framework::Web::WIREGUARD_IMPORT_UNAVAILABLE)
   end
 
+  it 'rejects a browser import when OPNsense is disabled before the integration lock is acquired' do
+    settings = Service::Settings.new
+    settings.set(:opnsense_skip, true)
+    revision = settings.integration_revision(:opnsense_interface_addr)
+    settings.delete(:opnsense_skip)
+    helper = allow_any_instance_of(Service::Helpers)
+    helper.to receive(:with_wireguard_config).and_wrap_original do |import, **args, &block|
+      settings.set(:opnsense_skip, true)
+      import.call(**args, &block)
+    end
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+
+    input = URI.encode_www_form(wireguardconfig: 'synthetic-config', destination_revision: revision)
+    response = web_request.post('/wireguard-import', input:)
+
+    expect(response.status).to eq(200)
+    expect(response.body).to include(Framework::Web::WIREGUARD_IMPORT_UNAVAILABLE)
+  end
+
   it 'renders the stats page without an update notification row' do
     response = web_request.get('/')
 
     expect(response.status).to eq(200)
     expect(response.body).to include('protonvpn')
     expect(response.body).to include('unknown')
+  end
+
+  %w[light dark].each do |theme|
+    it "renders accessible readiness indicators in the #{theme} theme" do
+      ENV.update('UI_MODE' => theme, 'OPN_SKIP' => 'true')
+      worker_health.worker = :running
+      worker_health.observed(12_345, at: Framework::Lifecycle.clock)
+
+      page = expect_dashboard_readiness(200, 'skipped', 503, path: '/')
+      expect(page.body).to include("/css/#{theme}.css", 'aria-label="Disabled"', 'aria-label="Not ready"',
+                                   'aria-label="Forwarded port ready"', 'sse:status_changed, sse:refresh')
+      expect(File.read(File.expand_path("../../public/css/#{theme}.css", __dir__)))
+        .to match(/\.gray-dot\s*\{\s*background-color:/)
+    end
+  end
+
+  it 'waits for current-process reconciliation on startup and restart despite persisted success' do
+    target = SpecDatabase.observe_opnsense_status!
+    target.set_pending_apply(12_345, [])
+    target.complete_opnsense_apply(12_345)
+    Stat.dataset.update(last_checked: Time.now)
+    worker_health.worker = :starting
+    expect_dashboard_readiness(503, 503, 503, path: '/')
+
+    worker_health.worker = :running
+    worker_health.observed(12_345, at: Framework::Lifecycle.clock)
+    expect_dashboard_readiness(200, 503, 503)
+
+    worker_health.reconciled(:opnsense, 12_345)
+    worker_health.reconciled(:qbit, 12_345)
+    ready = expect_dashboard_readiness(200, 200, 200)
+    expect(ready.body).to include('aria-label="Saved alias reconciled"', 'aria-label="Forwarded port synchronized"')
+    expect(ready.body).not_to include('apply: acknowledged', 'sync: synced', 'View logs', 'running port:')
+
+    worker_health.worker = :starting
+    expect_dashboard_readiness(503, 503, 503)
+    worker_health.worker = :running
+    worker_health.observed(12_345, at: Framework::Lifecycle.clock)
+    expect_dashboard_readiness(200, 503, 503)
+  end
+
+  it 'refreshes readiness as the forwarded port changes, expires and recovers' do
+    now = 100
+    allow(Framework::Lifecycle).to receive(:clock) { now }
+    SpecDatabase.observe_opnsense_status!
+    worker_health.worker = :running
+    worker_health.observed(12_345, at: now)
+    worker_health.reconciled(:opnsense, 12_345)
+    worker_health.reconciled(:qbit, 12_345)
+    expect_dashboard_readiness(200, 200, 200, path: '/')
+
+    worker_health.observed(23_456, at: now)
+    expect_dashboard_readiness(200, 503, 503)
+    worker_health.reconciled(:qbit, 23_456)
+    expect_dashboard_readiness(200, 503, 200)
+
+    now += Service::Proton::LEASE_SECONDS
+    expect_dashboard_readiness(503, 503, 503)
+    worker_health.observed(23_456, at: now)
+    expect_dashboard_readiness(200, 503, 200)
+    worker_health.reconciled(:opnsense, 23_456)
+    expect_dashboard_readiness(200, 200, 200)
   end
 
   it 'renders Gluetun status from its own state and synchronization history' do
@@ -219,7 +328,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     response = web_request.get('/')
 
     expect(response.status).to eq(200)
-    expect(response.body).to include('<em>gluetun</em>', 'current port: 51820', 'sync: pending')
+    expect(response.body).to include('<em>gluetun</em>', 'current port: 51820', 'Port sync pending.')
     expect(response.body).not_to include('<em>protonvpn</em>', 'sync: skipped')
     expect(web_request.get('/history').body).to include('<th>source</th>', '<td>gluetun</td>', '<td>proton</td>')
   end
@@ -242,54 +351,73 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
         opnsense_skipped: false, qbit_skipped: false
       )
       PortTransition.mark_error('opnsense', 23_456, source_name: other)
-      target = Source[name: 'opnsense'].tap(&:seed_tables)
-      target.set_current_port(34_567)
+      target = SpecDatabase.observe_opnsense_status!
+      target.observe_opnsense_saved_port(34_567)
       target.set_pending_apply(23_456, [pending_history.id])
 
       response = web_request.get('/partials/status')
       expect(response.status).to eq(200)
       expect(response.body.split('<em>opnsense</em>').last.split('<em>qbittorrent</em>').first)
-        .to include('current port: 34567', 'sync: pending')
-      expect(response.body.split('<em>qbittorrent</em>').last).to include('sync: synced')
+        .to include('alias port: 34567', 'Alias apply pending.')
+      expect(response.body.split('<em>qbittorrent</em>').last).to include('Waiting for current port reconciliation.')
       expect(old_history.refresh.values).to eq(old_values)
 
       # Acquisition outages leave the last assignment and pending target intact.
       source.stat.update(last_checked: Time.now - 10_000)
-      expect(web_request.get('/partials/status').body).to include('sync: pending')
+      expect(web_request.get('/partials/status').body).to include('Alias apply pending.')
       expect(Source[name: 'opnsense'].pending_apply_port).to eq(23_456)
 
-      PortTransition.mark_opnsense_applied(23_456, transition_ids: target.pending_apply_transition_ids)
-      target.set_current_port(23_456)
-      target.clear_pending_apply
+      PortTransition.mark_opnsense_apply_acknowledged(23_456, transition_ids: target.pending_apply_transition_ids)
+      target.complete_opnsense_apply(23_456)
       response = web_request.get('/partials/status')
-      expect(response.body).to include('sync: synced')
-      expect(response.body).not_to include('sync: pending')
+      expect(response.body).to include('alias port: 23456', 'Waiting for current alias reconciliation.')
+      expect(response.body).not_to include('Alias apply pending.')
       expect(old_history.refresh.values).to eq(old_values)
     end
   end
 
   it 'shows pending apply work even when the selected source has no transition history' do
-    target = Source[name: 'opnsense'].tap(&:seed_tables)
-    target.set_pending_apply(23_456, [])
+    target = SpecDatabase.observe_opnsense_status!
+    target.set_pending_apply(Source[name: 'proton'].get_current_port, [])
 
-    expect(web_request.get('/partials/status').body).to include('sync: pending')
+    expect(web_request.get('/partials/status').body).to include('Alias apply pending.')
   end
 
-  it 'stops showing pending after clearing a marker for a replaced port' do
-    history = PortTransition.record_transition(
-      previous_port: 23_456, new_port: 12_345, opnsense_skipped: false, qbit_skipped: false
+  it 'reports the current port failure while preserving an older recovery marker' do
+    target = SpecDatabase.observe_opnsense_status!
+    scope = target.counter.opnsense_target
+    older = PortTransition.record_transition(
+      previous_port: 12_345, new_port: 23_456, opnsense_skipped: false, qbit_skipped: false, opnsense_target: scope
     )
-    PortTransition.mark_synced('opnsense', 12_345)
-    target = Source[name: 'opnsense'].tap(&:seed_tables)
-    target.set_pending_apply(23_456, [history.id])
-    expect(web_request.get('/partials/status').body).to include('sync: pending')
+    current = PortTransition.record_transition(
+      previous_port: 23_456, new_port: 34_567, opnsense_skipped: false, qbit_skipped: false, opnsense_target: scope
+    )
+    Source[name: 'proton'].set_current_port(current.new_port)
+    target.observe_opnsense_saved_port(older.new_port)
+    target.set_pending_apply(older.new_port, [older.id])
+    target.stage_opnsense_save(current.new_port, current.id)
+    PortTransition.mark_error('opnsense', current.new_port, target: scope)
 
-    target.clear_pending_apply
+    response = expect_dashboard_readiness(503, 503, 503)
+    expect(response.body).to include('alias port: 23456', 'Alias reconciliation failed.')
+    expect(response.body).not_to include('Alias apply pending.')
+    expect(target.refresh.pending_apply_port).to eq(older.new_port)
+    expect(target.pending_apply_transition_ids).to eq([older.id])
+    expect(target.unresolved_opnsense_save_ids(current.new_port)).to eq([current.id])
+    expect(older.refresh.sync_status('opnsense')).to eq('pending')
+    expect(current.refresh.sync_status('opnsense')).to eq('error')
+  end
+
+  it 'ignores pending work and failures for other ports or OPNsense targets' do
+    target = SpecDatabase.observe_opnsense_status!
+    target.set_pending_apply(23_456, [])
+    PortTransition.record_transition(previous_port: 23_456, new_port: 12_345, opnsense_skipped: false,
+                                     qbit_skipped: false, opnsense_target: 'different-target')
+    PortTransition.mark_error('opnsense', 12_345, target: 'different-target')
 
     response = web_request.get('/partials/status')
-    expect(response.body).to include('sync: synced')
-    expect(response.body.split('<em>opnsense</em>').last.split('<em>qbittorrent</em>').first)
-      .not_to include('sync: pending')
+    expect(response.body).to include('Waiting for current alias reconciliation.')
+    expect(response.body).not_to include('Alias apply pending.', 'Alias reconciliation failed.')
   end
 
   it 'masks Gluetun credentials on the about page' do
@@ -297,7 +425,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
                'GLUETUN_ADDR' => 'http://secret-user:secret-pass@gluetun:8000/control')
     response = web_request.get('/about')
 
-    expect(response.body).to include('PORT_SOURCE: proton', 'GLUETUN_API_KEY: ***', 'GLUETUN_SSL_VERIFY: false',
+    expect(response.body).to include('PORT_SOURCE: proton', 'GLUETUN_API_KEY: ***', 'GLUETUN_SSL_VERIFY: true',
                                      'GLUETUN_ADDR: http://***@gluetun:8000/control')
     expect(response.body).not_to include(ENV['GLUETUN_ADDR'], 'secret-key', 'secret-user', 'secret-pass')
   end
@@ -354,6 +482,42 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.body).not_to include('http-equiv="refresh"', 'auto-refresh', 'name="refresh"')
   end
 
+  it 'encodes build and release text separately from GitHub path components' do
+    value = %q(v1/a?b&c" hx-get="/example"><em>')
+    ENV['VERSION'] = 'v2.6.0'
+    ENV['COMMIT_SHA'] = ENV['BUILD_DATE'] = value
+    Notification.create(name: 'update_available', info: value, active: true)
+    about = web_request.get('/about').body
+    tag = "https://github.com/clajiness/qbop/releases/tag/#{URI.encode_uri_component(value)}"
+    expect(about.scan(tag).size).to eq(2)
+    expect(about).to include("/commit/#{URI.encode_uri_component(value)}", "built: #{Rack::Utils.escape_html(value)}")
+    expect(about).not_to include(value, 'hx-get="/example"', '&amp;amp;')
+    ENV['VERSION'] = value
+    expect(web_request.get('/about').body).to include("#{Rack::Utils.escape_html(value)}<br>")
+  end
+
+  it 'escapes source names in the dashboard, live partials and history without escaping markup' do
+    value = '<b hx-get="/example">A & B</b>'
+    allow(Service::PortSource).to receive(:name).and_return(value)
+    DB[:port_transitions].insert(source_name: value, new_port: 12_345, detected_at: Time.now)
+    %w[/ /partials/status /history /partials/history].each do |path|
+      page = web_request.get(path).body
+      expect(page).to include(Rack::Utils.escape_html(value))
+      expect(page).not_to include(value, '&amp;amp;')
+      expect(page).to include('<span class="red-dot" role="img"') unless path.include?('history')
+    end
+  end
+
+  it 'escapes WireGuard options as text and quoted attributes' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
+    value = 'A & B" hx-get="/example"><em>'
+    targets = { instances: [{ uuid: value, name: value, interface: 'wg0' }], peers: [{ uuid: value, name: value }] }
+    allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_return(targets)
+    page = web_request.get('/tools').body
+    expect(page.scan(Rack::Utils.escape_html(value)).size).to eq(4)
+    expect(page).not_to include(value, 'hx-get="/example"', '&amp;amp;')
+  end
+
   it 'renders update notification details when present' do
     ENV['VERSION'] = 'v2.6.0'
     Notification.create(name: 'update_available', info: 'v2.7.0', active: true)
@@ -369,12 +533,21 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.body).to match(
       %r{<h4><em>image</em></h4>\s*<blockquote>\s*commit:\s*unknown\s*<br>\s*built: unknown\s*</blockquote>}
     )
-    headings = response.body.scan(%r{<h4><em>(.*?)</em></h4>}).flatten
-    expect(headings.first(6)).to eq(
-      ['app version', 'image', 'schema version', 'ruby version', 'app uptime', 'github repo']
-    )
-    expect(headings).not_to include('commit', 'build date')
     expect(response.body).not_to include('BASIC_AUTH_ENABLED', 'BASIC_AUTH_USER', 'BASIC_AUTH_PASS')
+  end
+
+  it 'keeps About essentials visible with diagnostics in a closed native disclosure' do
+    response = web_request.get('/about')
+    overview, details = response.body.split('<details class="about-technical-details">')
+    headings = overview.scan(%r{<h4><em>(.*?)</em></h4>}).flatten
+
+    expect(headings).to eq(['app version', 'image', 'app uptime', 'github repo', 'account'])
+    expect(overview).to include('href="/api-keys"')
+    expect(details).to match(%r{\A\s*<summary>technical details</summary>})
+    expect(details.scan(%r{<h4><em>(.*?)</em></h4>}).flatten)
+      .to eq(['schema version', 'ruby version', 'configuration', 'ruby gemfile'])
+    expect(details[%r{<pre>(.*?)</pre>\s*</details>}m, 1])
+      .to eq(Rack::Utils.escape_html(File.read('Gemfile').rstrip))
   end
 
   it 'always shows authentication defaults while masking secrets' do
@@ -425,7 +598,12 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(web_request.get('/about').body).to include('1d, 1h, 1m, 3s')
   end
 
+  def wireguard_revision
+    Service::Settings.new.integration_revision(:opnsense_interface_addr)
+  end
+
   it 'renders the tools page' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     targets = {
       instances: [{ uuid: '11111111-1111-4111-8111-111111111111', name: 'proton-instance', interface: 'wg0' }],
       peers: [{ uuid: '22222222-2222-4222-8222-222222222222', name: 'proton-peer' }]
@@ -478,7 +656,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(Service::ProtonWireguardRotation).not_to receive(:new)
 
     response = web_request.post(
-      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
+      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config,
+                                                      destination_revision: wireguard_revision)
     )
 
     expect(response.status).to eq(200)
@@ -487,23 +666,25 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
   end
 
   it 'keeps the tools page available when WireGuard target loading fails' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_raise(
-      Service::Opnsense::WireguardImportError, 'could not load OPNsense WireGuard targets: unavailable'
+      Service::Opnsense::WireguardImportError, 'downstream-private-details'
     )
 
     response = web_request.get('/tools')
 
     expect(response.status).to eq(200)
     expect(response.body).to include(
-      'could not load OPNsense WireGuard targets: unavailable',
+      'integration request failed',
       'generate wireguard public key',
       'get public ip address'
     )
-    expect(response.body).not_to include('id="wgimportform"')
+    expect(response.body).not_to include('id="wgimportform"', 'downstream-private-details')
     expect(response.body).not_to include('reload tools to use the wireguard importer')
   end
 
   it 'updates the selected OPNsense WireGuard instance and peer synchronously' do # rubocop:disable Metrics/BlockLength
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
     instance_uuid = '11111111-1111-4111-8111-111111111111'
     peer_uuid = '22222222-2222-4222-8222-222222222222'
     parsed = {
@@ -532,6 +713,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       {
         wireguardconfig: 'stale pasted config',
         wireguardfile: uploaded,
+        destination_revision: wireguard_revision,
         wireguardinstance: instance_uuid,
         wireguardpeer: peer_uuid,
         wireguardrenamepeer: 'true'
@@ -554,7 +736,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_return(instances: [], peers: [])
 
     response = web_request.post(
-      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
+      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config,
+                                                      destination_revision: wireguard_revision)
     )
 
     expect(response.status).to eq(200)
@@ -562,7 +745,52 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.body).not_to include('distinctive-private-config-value')
   end
 
+  it 'rejects private configuration and private keys supplied through the browser query string' do
+    expect(Service::ProtonWireguard).not_to receive(:new)
+    expect(Service::Opnsense).not_to receive(:new)
+    expect_any_instance_of(Service::Helpers).not_to receive(:generate_wg_public_key)
+
+    requests = {
+      '/wireguard-import?wireguardconfig=synthetic-query-secret' => 'wireguardconfig=body-value',
+      '/wireguard-import?wireguardfile=synthetic-query-secret' => 'wireguardconfig=body-value',
+      '/pubkey?privatekey=synthetic-query-secret' => 'privatekey=body-value'
+    }
+    requests.each do |path, body|
+      response = web_request.post(path, input: body)
+      expect(response.status).to eq(422)
+      expect(response['cache-control']).to eq('private, no-store')
+      expect(response.body).not_to include('synthetic-query-secret', 'body-value')
+    end
+  end
+
+  it 'enforces the same 16 KiB configuration limit for uploaded files and pasted text' do
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
+    allow_any_instance_of(Service::Opnsense).to receive(:wireguard_targets).and_return(instances: [], peers: [])
+    expect(Service::ProtonWireguardRotation).not_to receive(:new)
+    config = 'x' * (Service::ProtonWireguard::MAX_CONFIG_BYTES + 1)
+    form = { destination_revision: wireguard_revision }
+    upload = Rack::Multipart::UploadedFile.new(
+      nil, 'text/plain', false, filename: 'proton.conf', io: StringIO.new(config)
+    )
+    multipart = Rack::Multipart.build_multipart(form.merge(wireguardfile: upload))
+
+    content_type = "multipart/form-data; boundary=#{Rack::Multipart::MULTIPART_BOUNDARY}"
+    responses = [
+      web_request.post('/wireguard-import', input: URI.encode_www_form(form.merge(wireguardconfig: config))),
+      web_request.post('/wireguard-import', input: multipart, 'CONTENT_TYPE' => content_type)
+    ]
+    responses.each do |response|
+      expect(response.body).to include('configuration exceeds 16384 bytes')
+      expect(response.body).not_to include(config)
+    end
+  end
+
   it 'does not render a pasted private configuration after a successful rename' do # rubocop:disable Metrics/BlockLength
+    Service::Settings.new.set(:opnsense_interface_addr, 'https://firewall.test')
+    target = Source[name: 'opnsense'].tap(&:seed_tables)
+    target.select_opnsense_target('active-alias')
+    target.set_pending_apply(23_456, [])
+    target.complete_opnsense_apply(23_456)
     submitted_config = '[Interface] distinctive-success-private-config-value'
     instance_uuid = '11111111-1111-4111-8111-111111111111'
     peer_uuid = '22222222-2222-4222-8222-222222222222'
@@ -578,12 +806,13 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       instance_uuid: instance_uuid,
       peer_uuid: peer_uuid,
       rename_peer: true
-    ).and_return(instance_name: 'proton-instance', peer_name: 'Proton_SE108')
+    ).and_yield.and_return(instance_name: 'proton-instance', peer_name: 'Proton_SE108')
 
     response = web_request.post(
       '/wireguard-import',
       input: URI.encode_www_form(
         wireguardconfig: submitted_config,
+        destination_revision: wireguard_revision,
         wireguardinstance: instance_uuid,
         wireguardpeer: peer_uuid,
         wireguardrenamepeer: 'true'
@@ -593,6 +822,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(response.status).to eq(200)
     expect(response.body).to include('updated instance proton-instance and peer Proton_SE108')
     expect(response.body).not_to include('distinctive-success-private-config-value')
+    expect(Source[name: 'opnsense'].opnsense_acknowledged_port).to be_nil
   end
 
   it 'does not render a pasted private configuration after a rotation failure' do
@@ -602,11 +832,12 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     rotation = instance_double(Service::ProtonWireguardRotation)
     allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
     allow(rotation).to receive(:rotate).and_raise(
-      Service::ProtonWireguardRotation::Error, 'rotation failed; rollback completed'
+      Service::ProtonWireguardRotation::Error.safe('rotation failed; rollback completed')
     )
 
     response = web_request.post(
-      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
+      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config,
+                                                      destination_revision: wireguard_revision)
     )
 
     expect(response.status).to eq(200)
@@ -624,10 +855,11 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     rotation = instance_double(Service::ProtonWireguardRotation)
     allow(Service::ProtonWireguardRotation).to receive(:new).and_return(rotation)
     allow(rotation).to receive(:rotate)
-      .and_raise(Service::ProtonWireguardRotation::Busy, 'another rotation is already in progress')
+      .and_raise(Service::ProtonWireguardRotation::Busy.safe('another rotation is already in progress'))
 
     response = web_request.post(
-      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config)
+      '/wireguard-import', input: URI.encode_www_form(wireguardconfig: submitted_config,
+                                                      destination_revision: wireguard_revision)
     )
 
     expect(response.status).to eq(409)
@@ -723,17 +955,28 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
   end
 
   it 'renders complete live pages without requiring HTMX request headers' do
+    script = JSON.parse(File.read('.github/frontend-assets.json')).fetch('htmx.org').fetch('path')
     { '/' => 'status', '/history' => 'history', '/logs' => 'logs' }.each do |path, region|
       response = web_request.get(path)
 
       expect(response.status).to eq(200)
-      expect(response.body).to include('<!doctype html>', '/js/vendor/htmx-2.0.10.min.js')
+      expect(response.body).to include('<!doctype html>', script.delete_prefix('public'))
       expect(response.body.scan('sse-connect="/events"').length).to eq(1)
-      trigger = region == 'logs' ? 'sse:refresh' : "sse:#{region}_changed, sse:refresh"
+      trigger = {
+        'status' => 'sse:status_changed, sse:refresh, every 15s',
+        'history' => 'sse:history_changed, sse:refresh',
+        'logs' => 'sse:refresh'
+      }.fetch(region)
       expect(response.body).to include("hx-trigger=\"#{trigger}\"")
       expect(response.body).not_to include('http-equiv="refresh"', 'name="refresh"', 'window.location.reload')
     end
     expect(web_request.get('/about').body).not_to include('sse-connect=')
+  end
+
+  it 'queues only the latest dashboard refresh when the timer and SSE events overlap' do
+    page = web_request.get('/')
+    region = page.body[/<div id="status"[^>]*>/m]
+    expect(region).to include('hx-get="/partials/status"', 'hx-sync="this:queue last"')
   end
 
   it 'renders current status and synchronization progress as an uncached partial' do
@@ -741,19 +984,28 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
       previous_port: 11_111, new_port: 12_345, opnsense_skipped: false, qbit_skipped: false
     )
     pending = web_request.get('/partials/status')
-    expect(pending.body.scan('sync: pending').length).to eq(2)
+    expect(pending.body).to include(
+      'alias port: unknown', 'Waiting for a saved alias read.', 'last updated: unknown', 'Port sync pending.'
+    )
+    expect(pending.body).not_to include('running port:', 'last configuration update:')
 
-    PortTransition.mark_synced('opnsense', transition.new_port)
+    target = SpecDatabase.observe_opnsense_status!
+    target.set_pending_apply(transition.new_port, [transition.id])
+    PortTransition.mark_opnsense_apply_acknowledged(transition.new_port, transition_ids: [transition.id])
+    target.complete_opnsense_apply(transition.new_port)
     response = web_request.get('/partials/status')
     expect(response.status).to eq(200)
-    expect(response['cache-control']).to eq('no-store')
-    expect(response.body).to include('current port: 12345', 'sync: synced', 'sync: pending')
+    expect(response['cache-control']).to eq('private, no-store')
+    expect(response.body).to include(
+      'alias port: 12345', 'Waiting for current alias reconciliation.', 'Port sync pending.'
+    )
     expect(response.body).not_to include('<!doctype', '<script', 'terminal-nav', '<form')
 
     PortTransition.mark_error('qbit', transition.new_port)
-    expect(web_request.get('/partials/status').body).to include('sync: error')
+    expect(web_request.get('/partials/status').body).to include('Port sync failed.')
     PortTransition.mark_synced('qbit', transition.new_port)
-    expect(web_request.get('/partials/status').body.scan('sync: synced').length).to eq(2)
+    expect(web_request.get('/partials/status').body).to include('Waiting for current port reconciliation.',
+                                                                'Waiting for current alias reconciliation.')
   end
 
   it 'keeps log count and ordering in live requests and escapes logged HTML' do
@@ -768,12 +1020,15 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     expect(log_region).to include('hx-trigger="sse:refresh"')
     expect(log_region).not_to include('delay:', 'throttle:')
     expect(page.body).to include('&lt;script&gt;alert(1)&lt;/script&gt;')
+    live = web_request.get('/partials/logs?lines=500&direction=desc')
+    expect(live.body).to include('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(live.body).not_to include('<script>', '&amp;lt;')
     expect(page.body.index('<form')).to be < page.body.index('id="logs"')
 
     allow_any_instance_of(Service::Helpers).to receive(:log_lines_to_a).with(500, false).and_return(['oldest'])
     partial = web_request.get('/partials/logs?lines=500&direction=asc')
     expect(partial.status).to eq(200)
-    expect(partial['cache-control']).to eq('no-store')
+    expect(partial['cache-control']).to eq('private, no-store')
     expect(partial.body).to include('last 500 lines of log output, oldest first', 'oldest')
     expect(partial.body).not_to include('<!doctype', '<form')
   end
@@ -794,7 +1049,7 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     )
     partial = web_request.get('/partials/history?page=2&per_page=50')
     expect(partial.status).to eq(200)
-    expect(partial['cache-control']).to eq('no-store')
+    expect(partial['cache-control']).to eq('private, no-store')
     expect(partial.body).to include('showing 51&ndash;61 of 61', 'page 2 of 2', '/history?page=1&per_page=50')
     expect(partial.body).not_to include('<!doctype', '<form', 'refresh=')
   end
@@ -883,7 +1138,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
 
     expect(response.body).to include("<td>#{synced.refresh.opnsense_synced_at}</td>")
     expect(response.body).to include("<td>#{synced.qbit_synced_at}</td>")
-    expect(response.body).to include('<td>pending</td>', '<td>error</td>', '<td>skipped</td>')
+    expect(response.body).to include('<th>opnsense</th>', '<td>pending</td>', '<td>error</td>', '<td>skipped</td>')
+    expect(response.body).not_to include('opnsense configuration</th>', 'The running firewall port is unknown.')
     expect(response.body).not_to match(%r{<td>\s*synced\s*</td>})
   end
 

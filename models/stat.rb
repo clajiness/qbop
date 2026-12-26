@@ -11,7 +11,7 @@ class Stat < Sequel::Model # rubocop:disable Style/Documentation
 
   def after_save
     super
-    db.after_commit { Framework::Events.publish(:status_changed) }
+    db.after_commit(savepoint: true) { Framework::Events.publish(:status_changed) }
   end
 
   def self.by_source_id

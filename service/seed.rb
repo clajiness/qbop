@@ -10,8 +10,7 @@ module Service
 
     def seed
       config = SynchronizationConfiguration.resolve(Settings.new)
-      port_data = Source.find_or_create(name: config.port_source)
-      port_data.seed_tables
+      Source.find_or_create(name: config.port_source).seed_tables if config.port_source
 
       opnsense_data = Source.find_or_create(name: 'opnsense')
       opnsense_data.seed_tables

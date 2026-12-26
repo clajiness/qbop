@@ -40,7 +40,7 @@ RSpec.describe 'Encrypted settings storage and resolution' do # rubocop:disable 
       end
       expect(Service::Settings.new.value(key)).to eq(plaintext)
       expect(Service::Helpers.new.env_variables[key]).to eq(plaintext)
-      expect(Setting.count).to eq(1)
+      expect(Setting.where(name: key.to_s).count).to eq(1)
     end
 
     it "keeps meaningful #{environment_name} authoritative without decrypting an overridden DB row" do
@@ -72,7 +72,7 @@ RSpec.describe 'Encrypted settings storage and resolution' do # rubocop:disable 
         expect(result.environment_override?).to be(false)
         expect(result.environment_name).to be_nil
       end
-      expect(Setting.count).to eq(1)
+      expect(Setting.where(name: key.to_s).count).to eq(1)
     end
 
     it "preserves absent and legacy blank #{environment_name} without importing or creating a key" do
@@ -244,7 +244,7 @@ RSpec.describe 'Encrypted settings storage and resolution' do # rubocop:disable 
     expect(Service::Settings.new.value(:gluetun_pass)).to eq('gluetun-private-credential')
     expect(File.read(key_path)).to eq(key_material)
     expect(settings.delete(:gluetun_pass).value).to be_nil
-    expect(Setting.count).to eq(0)
+    expect(Setting.select_map(:name)).to eq(['integration_destination_gluetun_addr'])
     expect(File.read(key_path)).to eq(key_material)
     settings.set(:gluetun_pass, 'new-private-credential')
     expect(File.read(key_path)).to eq(key_material)
@@ -266,11 +266,16 @@ RSpec.describe 'Encrypted settings storage and resolution' do # rubocop:disable 
   it 'sanitizes database write failures that might contain encrypted material in their cause' do
     settings.set(:qbit_pass, 'original-private-credential')
     original = DB[:settings].first
-    dataset = double('settings dataset')
-    allow(Setting).to receive(:dataset).and_return(dataset)
-    allow(dataset).to receive(:insert_conflict).and_raise(Sequel::DatabaseError, 'enc:v1:private-credential')
+    DB.run(<<~SQL)
+      CREATE TEMP TRIGGER fail_credential_update BEFORE UPDATE ON settings
+      BEGIN
+        SELECT RAISE(ABORT, 'enc:v1:private-credential');
+      END
+    SQL
 
     expect_safe_failure { settings.set(:qbit_pass, 'private-credential') }
     expect(DB[:settings].all).to eq([original])
+  ensure
+    DB.run('DROP TRIGGER IF EXISTS fail_credential_update')
   end
 end

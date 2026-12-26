@@ -22,13 +22,13 @@ A pinned Ruby patch tag can eventually stop receiving upstream updates. A succes
 
 The release Dockerfile must already support the `BASE_IMAGE` argument, frozen installation, and Debian upgrades. An incompatible release fails with a request to publish a compatible normal release. **Initial rollout requires a normal application release containing the updated Dockerfile.** Merging the automation alone cannot retrofit the existing release. Publisher files must also be on the default branch before publishing runs can use them.
 
-For current release `v3.7.0`, the mutable tags are `v3.7.0`, `v3.7`, `v3`, and `latest`. All reference the same validated multiarch digest. Security rebuilds never touch branch tags such as `main` or superseded exact release tags. The `sha-<12-character-commit>` convention is legacy: no publication creates, overwrites, deletes, or migrates SHA tags. Historical references remain available unchanged, and the `sha-*` namespace stays reserved against branch collisions. Use `build-*` tags to identify individual validated images.
+Publishing `v4.0.0` sets the mutable tags `v4.0.0`, `v4.0`, `v4`, and `latest` to the same validated multiarch digest. The publisher derives the image's release version from the Git tag and sets the Docker build's `VERSION` argument. Security rebuilds never touch branch tags such as `main` or superseded exact release tags. The `sha-<12-character-commit>` convention is legacy: no publication creates, overwrites, deletes, or migrates SHA tags. Historical references remain available unchanged, and the `sha-*` namespace stays reserved against branch collisions. Use `build-*` tags to identify individual validated images.
 
 | Tag | Meaning |
 | --- | --- |
 | `sha-<commit-sha12>` | Legacy first image for a source commit; preserved unchanged, no longer created |
 | `build-<commit-sha12>-<run-id>-<attempt>` | Successfully validated and published staging candidate; write-once |
-| `v3.7.0`, `v3.7`, `v3`, `latest` | Current maintained stable release image; mutable |
+| `v4.0.0`, `v4.0`, `v4`, `latest` | Mutable release tags for v4.0.0 |
 | `main`, other branch tags | Most recently published image for that branch; mutable |
 | `staging-<run-id>-<attempt>` | Candidate awaiting validation and promotion |
 
@@ -50,7 +50,9 @@ Names whose normalized form is `latest`, a numeric release alias (`v3`, `v3.7`, 
 
 ## Validation and concurrency
 
-Before promotion, the publisher checks both AMD64 and ARM64 manifests and source/base labels. Isolated containers verify the released Ruby version, actual CPU architecture, byte-for-byte Gemfile/lockfile contents, and application startup with local HTTP. Failed validation does not change production tags.
+Before promotion, the publisher checks both AMD64 and ARM64 manifests and source/base labels. Isolated containers verify the released Ruby version, actual CPU architecture, byte-for-byte Gemfile/lockfile contents, and application startup with local HTTP. For hardened releases, the smoke test also runs with the Compose isolation settings and checks process privileges, file ownership, local liveness, and authenticated readiness. Failed validation does not change production tags.
+
+Use the [native AMD64 smoke test](native-amd64-smoke.md) to validate the v4.0.0 candidate on an x86-64 Ubuntu Docker host before publication.
 
 One `qbop-release-publish` Actions concurrency group covers the entire shared job, including building. This deliberately serializes builds as well as publication, avoiding competing candidates and extra orchestration. It does not cancel the running job and queues pending jobs with `queue: max`; see [GitHub concurrency behavior](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency). Source refs, the current release, registry versions, and the security base digest are checked again before individual tag writes. Legacy SHA tags are preserved, and final digest reads verify publication.
 

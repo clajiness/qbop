@@ -81,7 +81,7 @@ RSpec.describe PortTransition do # rubocop:disable Metrics/BlockLength
     unchanged = [older, unrelated, different_port, skipped, synced]
     before = unchanged.map { |record| record.refresh.values.dup }
 
-    described_class.mark_opnsense_applied(
+    described_class.mark_opnsense_apply_acknowledged(
       23_456, transition_ids: [origin, gluetun, different_port, skipped, synced].map(&:id), at: Time.at(20)
     )
 
@@ -97,17 +97,19 @@ RSpec.describe PortTransition do # rubocop:disable Metrics/BlockLength
     expect(described_class.latest_for_port(23_456, 'gluetun').id).to eq(unrelated.id)
   end
 
-  it 'uses only the last settled result for the requested port when recovering legacy apply errors' do
+  it 'keeps old firewall errors and updates only the selected target history' do
     attributes = { previous_port: 12_345, new_port: 23_456, opnsense_skipped: false, qbit_skipped: false }
-    error = described_class.record_transition(**attributes)
-    described_class.mark_error('opnsense', 23_456)
-    described_class.record_transition(**attributes, source_name: 'gluetun')
+    original = described_class.record_transition(**attributes, opnsense_target: 'original-firewall')
+    described_class.mark_error('opnsense', 23_456, target: 'original-firewall')
+    replacement = described_class.record_transition(**attributes, opnsense_target: 'replacement-firewall')
 
-    expect(described_class.pending_opnsense_error(23_456).id).to eq(error.id)
-    expect(described_class.pending_opnsense_error(34_567)).to be_nil
+    described_class.mark_synced('opnsense', 23_456, target: 'replacement-firewall')
+    described_class.mark_opnsense_apply_acknowledged(
+      23_456, transition_ids: [original.id], target: 'replacement-firewall'
+    )
 
-    described_class.mark_synced('opnsense', 23_456, source_name: 'gluetun')
-    expect(described_class.pending_opnsense_error(23_456)).to be_nil
+    expect(original.refresh.sync_status('opnsense')).to eq('error')
+    expect(replacement.refresh.sync_status('opnsense')).to eq('synced')
   end
 
   { 'opnsense' => 20_000, 'qbit' => 20_001 }.each do |source, port|
