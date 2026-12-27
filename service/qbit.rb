@@ -28,7 +28,7 @@ module Service
       end
 
       IntegrationError.check_status!(response, 'qBittorrent login')
-      cookie = response['set-cookie'].to_s[%r{\ASID=[A-Za-z0-9._~+/=-]+(?=;|\z)}]
+      cookie = response['set-cookie'].to_s[%r{\A(?!.*[\r\n])(?:SID|QBT_SID_[0-9]+)=[A-Za-z0-9._~+/=-]+(?=;|\z)}]
       return cookie if cookie
 
       raise IntegrationError.safe('qBittorrent login failed: no session cookie returned, check credentials')
