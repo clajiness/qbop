@@ -65,7 +65,25 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
     end
   end
 
-  describe '#qbt_auth_login' do
+  it 'reuses the modern session cookie for preferences reads and writes' do
+    allow(Faraday).to receive(:new).and_call_original
+    login = stub_request(:post, 'https://qbittorrent.local/api/v2/auth/login')
+            .to_return(status: 204, headers: { 'Set-Cookie' => 'QBT_SID_8080=test_sid; Path=/; HttpOnly' })
+    headers = { 'Cookie' => 'QBT_SID_8080=test_sid' }
+    read = stub_request(:get, 'https://qbittorrent.local/api/v2/app/preferences')
+           .with(headers: headers).to_return(body: '{"listen_port": 12345}')
+    write = stub_request(:post, 'https://qbittorrent.local/api/v2/app/setPreferences').with(headers: headers)
+
+    qbit = described_class.new(config)
+    expect(qbit.qbt_app_preferences).to eq(12_345)
+    qbit.qbt_app_set_preferences(54_321)
+
+    expect(login).to have_been_requested.once
+    expect(read).to have_been_requested.once
+    expect(write).to have_been_requested.once
+  end
+
+  describe '#qbt_auth_login' do # rubocop:disable Metrics/BlockLength
     it 'reports a login failure without the response body or request credentials' do
       response = Faraday::Response.new(status: 403, response_headers: {}, body: 'private-login-detail')
       allow(conn).to receive(:post).and_yield(request).and_return(response)
@@ -76,7 +94,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
       end
     end
 
-    it 'returns the qBittorrent session cookie' do
+    it 'returns the legacy qBittorrent session cookie' do
       response = Faraday::Response.new(status: 200, response_headers: { 'set-cookie' => 'SID=test_sid; HttpOnly' })
 
       allow(conn).to receive(:post).and_yield(request).and_return(response)
@@ -87,6 +105,45 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
       expect(request.headers['Content-Type']).to eq('application/x-www-form-urlencoded')
       expect(request.body).to eq('username=test_user&password=test_pass')
       expect(cookie).to eq('SID=test_sid')
+    end
+
+    %w[8080 80 49152].each do |port|
+      it "returns the modern session cookie for WebUI port #{port}" do
+        config[:qbit_addr] = 'https://qbittorrent.local:8443'
+        cookie = "QBT_SID_#{port}=test_sid._~+/=-"
+        response = Faraday::Response.new(status: 204, response_headers: { 'set-cookie' => cookie })
+        allow(conn).to receive(:post).and_yield(request).and_return(response)
+
+        expect(described_class.new(config).qbt_auth_login).to eq(cookie)
+      end
+    end
+
+    {
+      'a missing cookie' => nil,
+      'an unrelated cookie name' => 'OTHER=private-cookie',
+      'a modern name without a port' => 'QBT_SID_=private-cookie',
+      'a modern name with a nonnumeric port' => 'QBT_SID_80x0=private-cookie',
+      'a modern name with a signed port' => 'QBT_SID_-8080=private-cookie',
+      'an empty value' => 'QBT_SID_8080=; HttpOnly',
+      'an invalid value character' => 'QBT_SID_8080=private-cookie%00',
+      'a leading space' => ' QBT_SID_8080=private-cookie',
+      'a space before the attribute separator' => 'QBT_SID_8080=private-cookie ; HttpOnly',
+      'a comma as the cookie separator' => 'QBT_SID_8080=private-cookie, OTHER=second',
+      'a session cookie after another cookie' => 'OTHER=first; QBT_SID_8080=private-cookie',
+      'a header injection in the value' => "QBT_SID_8080=private-cookie\r\nX-Injected: value",
+      'a header injection after an attribute' => "QBT_SID_8080=private-cookie; HttpOnly\r\nX-Injected: value",
+      'a trailing newline' => "QBT_SID_8080=private-cookie\n"
+    }.each do |description, cookie|
+      it "safely rejects #{description}" do
+        headers = cookie ? { 'set-cookie' => cookie } : {}
+        response = Faraday::Response.new(status: 200, response_headers: headers, body: 'private-login-detail')
+        allow(conn).to receive(:post).and_yield(request).and_return(response)
+
+        expect { described_class.new(config).qbt_auth_login }.to raise_error(Service::IntegrationError) do |error|
+          expect(error.message).to include('no session cookie returned', 'check credentials')
+          expect(error.full_message).not_to include('private-', 'test_user', 'test_pass', 'X-Injected')
+        end
+      end
     end
   end
 
@@ -144,6 +201,7 @@ RSpec.describe Service::Qbit do # rubocop:disable Metrics/BlockLength
 
       expect(request.url_path).to eq('api/v2/app/setPreferences')
       expect(request.headers['Authorization']).to eq('Bearer qbt_test_key')
+      expect(request.headers).not_to have_key('Cookie')
       expect(request.headers['Content-Type']).to eq('application/x-www-form-urlencoded')
       expect(request.body).to eq('json=%7B%22listen_port%22%3A54321%7D')
     end
