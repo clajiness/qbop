@@ -53,8 +53,8 @@ RSpec.describe 'OPNsense pending apply persistence' do
   end
   # rubocop:enable Metrics/AbcSize
 
-  def check(job)
-    @clock += 45
+  def check(job, elapsed: 45)
+    @clock += elapsed
     job.send(:synchronize_port, job.send(:handle_port_forwarding))
   end
 
@@ -261,6 +261,98 @@ RSpec.describe 'OPNsense pending apply persistence' do
     check(new_job('proton'))
     expect(target.pending_apply_port).to be_nil
     expect(PortTransition.all.map { |history| history.sync_status('opnsense') }).to eq(%w[synced synced])
+  end
+
+  it 'starts cooldown when a timed-out apply returns and keeps reading the saved alias while waiting' do
+    attempts = []
+    allow(opnsense).to receive(:apply_changes) do
+      attempts << @clock
+      if attempts.one?
+        @clock += 60
+        raise Faraday::TimeoutError
+      end
+
+      double(status: 200, body: '{"status":"ok"}')
+    end
+    job = new_job('proton')
+    check(job, elapsed: 0)
+    check(job, elapsed: 5)
+    check(job, elapsed: 54)
+
+    expect(attempts).to eq([0])
+    expect(opnsense).to have_received(:get_alias_value).with('alias-uuid', exact_port: true).exactly(3).times
+    expect(opnsense).to have_received(:set_alias_value).once
+    expect(target.opnsense_saved_port).to eq(23_456)
+    expect(target.pending_apply_port).to eq(23_456)
+    expect(target.opnsense_acknowledged_port).to be_nil
+    expect(PortTransition.first.sync_status('opnsense')).to eq('error')
+
+    check(job, elapsed: 1)
+    check(job, elapsed: 1)
+    expect(attempts).to eq([0, 120])
+    expect(target.pending_apply_port).to be_nil
+    expect(target.opnsense_acknowledged_port).to eq(23_456)
+    expect(PortTransition.first.sync_status('opnsense')).to eq('synced')
+
+    @alias_port = 12_345
+    check(job, elapsed: 1)
+    expect(attempts).to eq([0, 120, 122])
+  end
+
+  %i[port alias].each do |identity|
+    it "reconciles a changed #{identity} and preserves the original cooldown when it returns" do
+      job = new_job('proton')
+      source = job.instance_variable_get(:@port_source)
+      check(job, elapsed: 0)
+      original_target = target.counter.opnsense_target
+
+      if identity == :port
+        allow(source).to receive(:current_port).and_return(34_567)
+      else
+        allow(opnsense).to receive(:get_alias_uuid).and_return('replacement-uuid')
+      end
+      check(job, elapsed: 10)
+      expect(@applied_ports).to eq([23_456, identity == :port ? 34_567 : 23_456])
+      expect(target.counter.opnsense_target == original_target).to eq(identity == :port)
+
+      allow(source).to receive(:current_port).and_return(23_456)
+      allow(opnsense).to receive(:get_alias_uuid).and_return('alias-uuid')
+      check(job, elapsed: 10)
+      check(job, elapsed: 39)
+      expect(opnsense).to have_received(:apply_changes).twice
+      expect(target.opnsense_acknowledged_port).to be_nil
+
+      check(job, elapsed: 1)
+      expect(@applied_ports.last).to eq(23_456)
+      expect(opnsense).to have_received(:apply_changes).exactly(3).times
+      expect(target.opnsense_acknowledged_port).to eq(23_456)
+      expect(target.pending_apply_port).to be_nil
+    end
+  end
+
+  it 'does not retry a superseded Proton generation when its cooldown expires during an alias read' do
+    job = new_job('proton')
+    queue = Queue.new
+    job.instance_variable_set(:@proton_observations, queue)
+    @apply_statuses = [500, 200]
+    reconcile_proton_observation(job, queue, elapsed: 0)
+    reconcile_proton_observation(job, queue, elapsed: 45)
+    expect(@applied_ports).to eq([23_456])
+
+    allow(opnsense).to receive(:get_alias_value) do
+      @clock = 60
+      job.send(:offer_proton_port, 34_567, @clock)
+      job.send(:offer_proton_port, 23_456, @clock)
+      @alias_port
+    end
+    reconcile_proton_observation(job, queue, elapsed: 14)
+    expect(@applied_ports).to eq([23_456])
+    expect(target.pending_apply_port).to eq(23_456)
+
+    allow(opnsense).to receive(:get_alias_value) { @alias_port }
+    job.send(:reconcile_proton_port, queue.pop(true))
+    expect(@applied_ports).to eq([23_456, 23_456])
+    expect(target.opnsense_acknowledged_port).to eq(23_456)
   end
 
   ['{"status":"failed"}', '{', '{}', '', '{"status":true}', '[]', '{"result":"ok"}'].each do |body|
@@ -841,6 +933,8 @@ RSpec.describe 'OPNsense pending apply persistence' do
     expect(target.pending_apply_transition_ids).to eq([original.id])
 
     check(restored)
+    expect(opnsense).to have_received(:apply_changes).twice
+    check(restored)
     expect(original.refresh.sync_status('opnsense')).to eq('synced')
     expect(target.pending_apply_port).to be_nil
     expect(opnsense).to have_received(:set_alias_value).once
@@ -961,7 +1055,7 @@ RSpec.describe 'OPNsense pending apply persistence' do
     expect(PortTransition.first.sync_status('opnsense')).to eq('pending')
 
     allow(data).to receive(:complete_opnsense_apply).and_call_original
-    check(job)
+    check(job, elapsed: 1)
 
     expect(opnsense).to have_received(:set_alias_value).once
     expect(@applied_ports).to eq([23_456])
@@ -1091,8 +1185,8 @@ RSpec.describe 'OPNsense pending apply persistence' do
     expect(health.status(config).last['opnsense']).to eq(200)
   end
 
-  def reconcile_proton_observation(job, queue)
-    @clock += 45
+  def reconcile_proton_observation(job, queue, elapsed: 45)
+    @clock += elapsed
     port = job.send(:handle_port_forwarding)
     job.send(:offer_proton_port, port, @clock)
     job.send(:reconcile_proton_port, queue.pop(true))
@@ -1127,7 +1221,7 @@ RSpec.describe 'OPNsense pending apply persistence' do
 
     target.invalidate_opnsense_acknowledgment
     allow(data).to receive(:complete_opnsense_apply).and_call_original
-    check(job)
+    check(job, elapsed: 1)
 
     expect(@applied_ports).to eq([23_456, 23_456])
     expect(target.opnsense_acknowledged_port).to eq(23_456)

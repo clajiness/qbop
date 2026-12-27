@@ -524,6 +524,61 @@ RSpec.describe 'Synchronization worker lifecycle' do # rubocop:disable Metrics/B
     resume_poll << true
   end
 
+  it 'renews the Proton lease while a slow alias reconfigure holds the OPNsense lock' do # rubocop:disable Metrics/BlockLength
+    config.merge!(opnsense_skip: 'false', qbit_skip: 'false')
+    apply_started = Queue.new
+    finish_apply = Queue.new
+    deadlines = Queue.new
+    resume_poll = Queue.new
+    qbit_checked = Queue.new
+    now = 0
+    allow(Framework::Lifecycle).to receive(:clock) { now }
+    allow(opnsense).to receive(:get_alias_uuid).and_return('alias-id')
+    allow(opnsense).to receive(:get_alias_value) do
+      now = 10 if now.zero?
+      23_456
+    end
+    allow(opnsense).to receive(:apply_changes) do
+      apply_started << true
+      finish_apply.pop
+      double(status: 200, body: '{"status":"ok"}')
+    end
+    allow(qbit).to receive(:qbt_app_preferences) do
+      qbit_checked << true
+      23_456
+    end
+    allow(lifecycle).to receive(:wait_until) do |deadline|
+      deadlines << deadline
+      resume_poll.pop
+    end
+
+    @worker = Thread.new { job.perform }
+    take(apply_started)
+    expect(take(deadlines)).to eq(45)
+    now = 45
+    resume_poll << true
+    expect(take(deadlines)).to eq(90)
+    expect(source).to have_received(:current_port).twice
+    expect(health.status(runtime_config).last).to include('protonvpn' => 200, 'opnsense' => 503)
+    expect do
+      Service::IntegrationSynchronization.exclusive(:opnsense_interface_addr) { nil }
+    end.to raise_error(Service::IntegrationSynchronization::Busy)
+
+    now = 65
+    finish_apply << true
+    take(qbit_checked)
+    expect(health.status(runtime_config).last).to include('opnsense' => 200)
+    expect(Source[name: 'opnsense'].opnsense_acknowledged_port).to eq(23_456)
+
+    lifecycle.shutdown
+    resume_poll << true
+    join_worker
+    expect(opnsense).to have_received(:apply_changes).once
+  ensure
+    finish_apply << true
+    resume_poll << true
+  end
+
   it 'discards a slow read from a superseded mapping when that port returns' do # rubocop:disable Metrics/BlockLength
     config[:qbit_skip] = 'false'
     read_started = Queue.new
@@ -684,34 +739,92 @@ RSpec.describe 'Synchronization worker lifecycle' do # rubocop:disable Metrics/B
     expect(source).to have_received(:current_port).once
   end
 
-  it 'drains a started alias save through an uncertain apply and leaves durable recovery intent' do
-    config.merge!(opnsense_skip: 'false', qbit_skip: 'false', opnsense_interface_addr: 'https://router.test',
-                  opnsense_alias_name: 'forwarded_port')
-    save_started = Queue.new
-    allow_save = Queue.new
-    allow(opnsense).to receive_messages(get_alias_uuid: 'alias-id', get_alias_value: 12_345)
-    allow(opnsense).to receive(:set_alias_value) do
-      save_started << true
-      allow_save.pop
+  %i[save apply].each do |phase| # rubocop:disable Metrics/BlockLength
+    it "drains an in-flight alias #{phase} and leaves durable intent after an uncertain apply" do # rubocop:disable Metrics/BlockLength
+      config.merge!(opnsense_skip: 'false', qbit_skip: 'false', opnsense_interface_addr: 'https://router.test',
+                    opnsense_alias_name: 'forwarded_port')
+      operation_started = Queue.new
+      finish_operation = Queue.new
+      pause_operation = lambda do
+        operation_started << true
+        finish_operation.pop
+      end
+      now = 0
+      allow(Framework::Lifecycle).to receive(:clock) { now }
+      allow(opnsense).to receive_messages(get_alias_uuid: 'alias-id', get_alias_value: 12_345)
+      allow(opnsense).to receive(:set_alias_value) { pause_operation.call if phase == :save }
+      allow(opnsense).to receive(:apply_changes) do
+        pause_operation.call if phase == :apply
+        raise Faraday::TimeoutError
+      end
+      expect(qbit).not_to receive(:qbt_app_preferences)
+
+      @worker = Thread.new { job.perform }
+      take(operation_started)
+      expect(Source[name: 'opnsense'].pending_apply_port).to eq(23_456)
+
+      lifecycle.shutdown
+      now = 100
+      drain = Thread.new { lifecycle.wait_for_background }
+      Timeout.timeout(3) { Thread.pass until drain.stop? }
+      expect(drain).to be_alive
+      finish_operation << true
+      Timeout.timeout(3) { drain.value }
+      join_worker
+
+      counter = Source[name: 'opnsense']
+      expect(counter.pending_apply_port).to eq(23_456)
+      expect(counter.opnsense_acknowledged_port).to be_nil
+      expect(PortTransition.first.sync_status('opnsense')).to eq('error')
+      expect(opnsense).to have_received(:apply_changes).once
+    ensure
+      finish_operation << true
+      drain&.kill&.join if drain&.alive?
     end
+  end
+
+  it 'wakes promptly at shutdown during the retry cooldown' do # rubocop:disable Metrics/BlockLength
+    config.merge!(opnsense_skip: 'false', qbit_skip: 'false')
+    qbit_checked = Queue.new
+    first_wait = Queue.new
+    second_wait = Queue.new
+    resume_poll = Queue.new
+    now = 0
+    allow(Framework::Lifecycle).to receive(:clock) { now }
+    allow(opnsense).to receive_messages(get_alias_uuid: 'alias-id', get_alias_value: 23_456)
     allow(opnsense).to receive(:apply_changes).and_raise(Faraday::TimeoutError)
-    expect(qbit).not_to receive(:qbt_app_preferences)
+    allow(qbit).to receive(:qbt_app_preferences) do
+      qbit_checked << true
+      23_456
+    end
+    allow(lifecycle).to receive(:wait_until).and_wrap_original do |original, deadline|
+      if deadline == 45
+        first_wait << true
+        resume_poll.pop
+      else
+        second_wait << deadline
+        original.call(deadline)
+      end
+    end
 
     @worker = Thread.new { job.perform }
-    take(save_started)
-    expect(Source[name: 'opnsense'].pending_apply_port).to eq(23_456)
+    take(first_wait)
+    take(qbit_checked)
+    now = 45
+    resume_poll << true
+    expect(take(second_wait)).to eq(90)
+    take(qbit_checked)
+    expect(opnsense).to have_received(:get_alias_value).twice
+    expect(health.status(runtime_config).last).to include('opnsense' => 503, 'qbit' => 200)
 
     lifecycle.shutdown
-    allow_save << true
     Timeout.timeout(3) { lifecycle.wait_for_background }
     join_worker
 
-    counter = Source[name: 'opnsense']
-    expect(counter.pending_apply_port).to eq(23_456)
-    expect(counter.opnsense_acknowledged_port).to be_nil
-    expect(PortTransition.first.sync_status('opnsense')).to eq('error')
     expect(opnsense).to have_received(:apply_changes).once
+    expect(source).to have_received(:current_port).twice
+    expect(Source[name: 'opnsense'].pending_apply_port).to eq(23_456)
   ensure
-    allow_save << true
+    resume_poll << true
   end
 end

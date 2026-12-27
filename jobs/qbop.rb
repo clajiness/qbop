@@ -10,12 +10,14 @@ class Qbop # rubocop:disable Metrics/ClassLength
   include SuckerPunch::Job
   WORKER_LOCK = Mutex.new
   RETRY_DELAY = 5
+  OPNSENSE_APPLY_RETRY_DELAY = 60
   DOWNSTREAM = { opnsense_interface_addr: :opnsense_skip, qbit_addr: :qbit_skip }.freeze
   SOURCE_SETTINGS = (Service::Settings.keys -
     DOWNSTREAM.flat_map { |address, skip| Service::IntegrationDestinations.keys(address) - [skip] }).freeze
   Observation = Data.define(:port, :generation, :expires_at, :poll_number)
   Downstream = Struct.new(:config, :capture_error, :startup_revision, :retry_at)
-  private_constant :WORKER_LOCK, :RETRY_DELAY, :DOWNSTREAM, :SOURCE_SETTINGS, :Observation, :Downstream
+  private_constant :WORKER_LOCK, :RETRY_DELAY, :OPNSENSE_APPLY_RETRY_DELAY, :DOWNSTREAM, :SOURCE_SETTINGS,
+                   :Observation, :Downstream
 
   def perform
     lifecycle.run_background { run_worker }
@@ -578,8 +580,11 @@ class Qbop # rubocop:disable Metrics/ClassLength
   end
 
   def waiting_to_retry_apply?(port)
-    target, attempted_port, deadline = @opnsense_retry
-    target == @opnsense_target && attempted_port == port && monotonic_now < deadline
+    return false unless @opnsense_retry_deadlines
+
+    now = monotonic_now
+    @opnsense_retry_deadlines.delete_if { |_target_and_port, deadline| deadline <= now }
+    @opnsense_retry_deadlines.key?([@opnsense_target, port])
   end
 
   def apply_opnsense_changes(forwarded_port, uuid, admitted: false)
@@ -588,9 +593,6 @@ class Qbop # rubocop:disable Metrics/ClassLength
     perform_sync_write('opnsense', forwarded_port) { reconfigure_opnsense_alias(forwarded_port, uuid) }
     @opnsense_completion = [@opnsense_target, forwarded_port, Service::SynchronizationConfiguration.opnsense_ack_revision]
     commit_opnsense_completion(forwarded_port)
-  rescue StandardError
-    @opnsense_retry = [@opnsense_target, forwarded_port, monotonic_now + RETRY_DELAY]
-    raise
   end
 
   def begin_opnsense_apply(port, admitted:)
@@ -603,7 +605,7 @@ class Qbop # rubocop:disable Metrics/ClassLength
   def commit_opnsense_completion(port)
     complete_opnsense_apply(port)
     @opnsense_completion = nil
-    @opnsense_retry = nil
+    @opnsense_retry_deadlines&.delete([@opnsense_target, port])
     mark_reconciled(:opnsense, port)
     log_sync(:info, 'OPNsense acknowledged reconfigure and saved alias readback matched')
   end
@@ -622,18 +624,25 @@ class Qbop # rubocop:disable Metrics/ClassLength
   end
 
   def reconfigure_opnsense_alias(forwarded_port, uuid)
-    response = @opnsense.apply_changes
-    result = Service::IntegrationError.json_object(response, 'OPNsense alias apply')
-    acknowledged = response.status == 200 && result['status'] == 'ok'
-    raise Service::IntegrationError.safe('OPNsense did not confirm the alias apply') unless acknowledged
-
+    request_opnsense_reconfigure
     saved_port = @opnsense.get_alias_value(uuid, exact_port: true)
-    if saved_port != forwarded_port.to_i
-      record_opnsense_read(@opnsense_target, saved_port)
+    unless saved_port == forwarded_port.to_i
       raise Service::IntegrationError.safe('OPNsense saved alias port did not match after apply')
     end
 
     @last_opnsense_read = [@opnsense_target, saved_port]
+  rescue StandardError
+    (@opnsense_retry_deadlines ||= {})[[@opnsense_target, forwarded_port]] = monotonic_now + OPNSENSE_APPLY_RETRY_DELAY
+    record_opnsense_read(@opnsense_target, saved_port) if saved_port
+    raise
+  end
+
+  def request_opnsense_reconfigure
+    response = @opnsense.apply_changes
+    result = Service::IntegrationError.json_object(response, 'OPNsense alias apply')
+    return if response.status == 200 && result['status'] == 'ok'
+
+    raise Service::IntegrationError.safe('OPNsense did not confirm the alias apply')
   end
 
   def opnsense_alias_scope

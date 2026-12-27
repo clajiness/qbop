@@ -446,19 +446,19 @@ RSpec.describe Qbop do # rubocop:disable Metrics/BlockLength
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'error', current_port: 12_345)
 
-    now = 4
+    now = 59
     job.send(:handle_opnsense, 23_456)
     expect(opnsense).to have_received(:apply_changes).once
 
-    now = 5
+    now = 60
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'error', current_port: 12_345)
 
-    now = 10
+    now = 119
     job.send(:handle_opnsense, 23_456)
     expect(opnsense).to have_received(:apply_changes).twice
 
-    now = 11
+    now = 120
     job.send(:handle_opnsense, 23_456)
     expect_opnsense_state(transition, opnsense_source, status: 'synced', current_port: 23_456)
     expect(transition.opnsense_error_at).to be_nil
