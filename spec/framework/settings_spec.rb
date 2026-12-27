@@ -747,7 +747,12 @@ RSpec.describe 'Browser Settings workflow' do # rubocop:disable Metrics/BlockLen
           'current_port' => 56_789, 'last_changed' => nil, 'connected' => true
         )
         expect_historical_opnsense_record
-        now += 45
+        now += 59
+        restarted.send(:run_loop_iteration)
+        expect(@client.get('/partials/status').body).to include('alias port: 56789', 'Alias reconciliation failed.')
+        expect(apply).to have_been_requested.once
+
+        now += 1
         restarted.send(:run_loop_iteration)
         expect(@client.get('/partials/status').body).to include('alias port: 56789', 'Saved alias reconciled')
         expect_historical_opnsense_record

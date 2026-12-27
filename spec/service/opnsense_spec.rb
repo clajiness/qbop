@@ -250,6 +250,36 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
     expect(request.url_path).to eq('api/firewall/alias/reconfigure')
   end
 
+  it 'applies endpoint-specific timeouts without changing the connection timeout or retrying HTTP requests' do
+    connections = []
+    allow(Net::HTTP).to receive(:new).and_wrap_original do |original, *args|
+      original.call(*args).tap { |http| connections << http }
+    end
+    base = 'https://opnsense.local/api'
+    stub_request(:get, "#{base}/firewall/alias/get_alias_uuid/test_alias").to_return(body: { uuid: alias_uuid }.to_json)
+    stub_request(:post, "#{base}/firewall/alias/reconfigure").to_return(body: '{"status":"ok"}')
+    stub_request(:post, "#{base}/firewall/alias/set_item/#{alias_uuid}").to_return(body: '{"result":"saved"}')
+    stub_request(:get, "#{base}/wireguard/service/show").with(query: { rowCount: '-1' }).to_return(body: '{"rows":[]}')
+    stub_request(:post, "#{base}/wireguard/service/reconfigure").to_return(body: '{"result":"ok"}')
+
+    client = described_class.new(config)
+    client.get_alias_uuid
+    client.apply_changes
+    client.set_alias_value(54_321, alias_uuid)
+    client.wireguard_runtime
+    client.reconfigure_wireguard
+
+    expect(connections.map { |http| [http.open_timeout, http.read_timeout, http.write_timeout, http.max_retries] })
+      .to eq([[5, 10, 10, 0], [5, 60, 60, 0], [5, 10, 10, 0], [5, 30, 30, 0], [5, 300, 300, 0]])
+  end
+
+  it 'surfaces a reconfigure timeout after a single POST' do
+    reconfigure = stub_request(:post, 'https://opnsense.local/api/firewall/alias/reconfigure').to_raise(Net::ReadTimeout)
+
+    expect { described_class.new(config).apply_changes }.to raise_error(Faraday::TimeoutError)
+    expect(reconfigure).to have_been_requested.once
+  end
+
   it 'reports a failed WireGuard save without echoing results, validation details or submitted keys' do
     stub_request(:post, "https://opnsense.local/api/wireguard/server/set_server/#{instance_uuid}")
       .to_return(body: { result: 'private-result', validations: { privkey: 'private-validation' } }.to_json)
@@ -259,16 +289,6 @@ RSpec.describe Service::Opnsense do # rubocop:disable Metrics/BlockLength
         expect(error.message).to include('could not update the wireguard instance')
         expect(error.full_message).not_to include('private-', instance_uuid)
       end
-  end
-
-  it 'allows enough time for OPNsense to finish a synchronous WireGuard apply' do
-    response = instance_double(Faraday::Response, status: 200, body: { 'result' => 'ok' }.to_json)
-    allow(Faraday).to receive(:new).and_return(conn)
-    allow(conn).to receive(:post).and_yield(request).and_return(response)
-
-    described_class.new(config).reconfigure_wireguard
-
-    expect(request.options.timeout).to eq(described_class::WIREGUARD_RECONFIGURE_TIMEOUT)
   end
 
   it 'returns all WireGuard runtime records' do

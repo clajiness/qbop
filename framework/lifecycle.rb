@@ -3,7 +3,7 @@ require_relative 'events'
 module Framework
   # Coordinates admission and background work in the single Puma process.
   class Lifecycle
-    BACKGROUND_GRACE = 90
+    BACKGROUND_GRACE = 150
     HTTP_GRACE = 900
 
     def self.clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)

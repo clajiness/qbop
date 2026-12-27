@@ -4,6 +4,7 @@ module Service
   # The Opnsense class provides methods to interact with the OPNsense firewall API.
   class Opnsense # rubocop:disable Metrics/ClassLength
     REQUEST_TIMEOUT = { open_timeout: 5, timeout: 10 }.freeze
+    ALIAS_RECONFIGURE_TIMEOUT = 60
     WIREGUARD_API_TIMEOUT = 30
     WIREGUARD_RECONFIGURE_TIMEOUT = 300
     OPN_UUID = /\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i
@@ -74,6 +75,7 @@ module Service
     def apply_changes
       @conn.post do |req|
         req.url 'api/firewall/alias/reconfigure'
+        req.options.timeout = ALIAS_RECONFIGURE_TIMEOUT
       end
     end
 
