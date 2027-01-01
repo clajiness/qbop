@@ -807,10 +807,23 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(account_page.body).not_to include('style=')
 
     about_page = client.get('/about')
-    expect(about_page.body).to include('<h4><em>account</em></h4>', 'href="/account"', 'href="/api-keys"')
-    account_position = about_page.body.index('<h4><em>account</em></h4>')
-    configuration_position = about_page.body.index('<h4><em>configuration</em></h4>')
-    expect(account_position).to be < configuration_position
+    expect(about_page.body).not_to include('<h4><em>account</em></h4>', 'href="/account"', 'href="/api-keys"')
+  end
+
+  it 'links to account and API key management below Settings configuration' do
+    create_account
+    client = ApplicationSessionClient.new(app)
+    login(client)
+
+    page = client.get('/settings')
+    expect(page.status).to eq(200)
+    configuration, account = page.body.split(%r{<hr>\s*<h4><em>account</em></h4>}, 2)
+    expect(configuration).to include('class="settings-section"')
+    expect(account).not_to include('class="settings-section"')
+    expect(account).to include('<a href="/account">manage email and password</a>',
+                               '<a href="/api-keys">create and manage api keys</a>')
+    expect(client.get('/account').body).to include('current email: admin@example.com')
+    expect(client.get('/api-keys').body).to include('<legend>create api key</legend>')
   end
 
   it 'renders the shared navigation with the current section active' do
@@ -822,7 +835,8 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
       '/' => ['stats', '/'],
       '/history' => ['history', '/history'],
       '/api-docs' => ['api docs', '/api-docs'],
-      '/api-keys' => ['api docs', '/api-docs'],
+      '/api-keys' => ['settings', '/settings'],
+      '/account' => ['settings', '/settings'],
       '/tools' => ['tools', '/tools'],
       '/logs' => ['logs', '/logs'],
       '/about' => ['about', '/about'],
@@ -1039,6 +1053,8 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
       expect(response.status).to eq(302)
       expect(redirect_path(response)).to eq('/account')
       expect(response.body).not_to include('<form', 'back to account')
+      account_page = client.get(redirect_path(response))
+      expect(account_page.body.scan(/class="menu-item active" href="([^"]+)"/).flatten).to eq(%w[/settings /settings])
     end
   end
 
@@ -1089,12 +1105,17 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     ENV['LOCAL_LOGIN_ENABLED'] = 'false'
     request = Rack::MockRequest.new(app)
     home = request.get('/')
-    about = request.get('/about')
+    settings_page = request.get('/settings')
 
     expect(home.status).to eq(200)
     expect(home.body).not_to include('action="/logout"', 'sign out')
-    expect(about.body).not_to include('href="/account"')
-    expect(about.body).to include('<h4><em>account</em></h4>', 'href="/api-keys"')
+    expect(settings_page.body).not_to include('href="/account"')
+    expect(settings_page.body).to include('<h4><em>account</em></h4>', 'href="/api-keys"')
+    [[settings_page, '/settings'], [request.get('/api-keys'), '/settings'],
+     [request.get('/api-docs'), '/api-docs']].each do |page, active_href|
+      expect(page.status).to eq(200)
+      expect(page.body.scan(/class="menu-item active" href="([^"]+)"/).flatten).to eq([active_href, active_href])
+    end
     expect(request.get('/history').status).to eq(200)
     expect(request.get('/setup').status).to eq(404)
     expect(request.post('/setup').status).to eq(404)
@@ -1122,12 +1143,12 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     disabled_app = described_class.build(session_secret_path: secret_path)
     client.instance_variable_set(:@request, Rack::MockRequest.new(disabled_app))
     home = client.get('/')
-    about = client.get('/about')
+    settings_page = client.get('/settings')
 
     expect(home.status).to eq(200)
     expect(home.body).not_to include('action="/logout"', 'sign out')
-    expect(about.body).not_to include('href="/account"')
-    expect(about.body).to include('<h4><em>account</em></h4>', 'href="/api-keys"')
+    expect(settings_page.body).not_to include('href="/account"')
+    expect(settings_page.body).to include('<h4><em>account</em></h4>', 'href="/api-keys"')
   end
 
   it 'always requires an API key independently of browser authentication' do
@@ -1345,7 +1366,9 @@ RSpec.describe Framework::Application do # rubocop:disable Metrics/BlockLength
     expect(redirect_path(response)).to eq('/api-keys')
     expect(ApiKey[first.api_key.id]).to be_nil
     expect(ApiKey[second.api_key.id]).not_to be_nil
-    expect(client.get('/api-keys').body).not_to include('first client')
+    keys_page = client.get(redirect_path(response))
+    expect(keys_page.body).not_to include('first client')
+    expect(keys_page.body.scan(/class="menu-item active" href="([^"]+)"/).flatten).to eq(%w[/settings /settings])
     expect(request.get('/api/stats', bearer_auth(first.token)).status).to eq(401)
     expect(request.get('/api/stats', bearer_auth(second.token)).status).to eq(200)
   end

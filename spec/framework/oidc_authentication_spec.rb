@@ -954,7 +954,7 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
       Stat.create(source_id: source.id, current_port: 12_345, same_port: 60, last_checked: Time.now)
     end
     create_account
-    client = OidcAuthenticationClient.new(build_full_app)
+    client = OidcAuthenticationClient.new(build_full_app(oidc_config(LOCAL_LOGIN_ENABLED: 'false')))
     SpecDatabase.observe_opnsense_status!
     begin_authorization(client)
     callback = complete_authorization(client)
@@ -965,7 +965,13 @@ RSpec.describe 'OpenID Connect browser authentication' do # rubocop:disable Metr
     expect(client.get('/about').status).to eq(200)
     expect(client.get('/about').body).to include('OIDC_CLIENT_SECRET: ***')
     expect(client.get('/about').body).not_to include(OIDC_SPEC_CLIENT_SECRET)
-    expect(client.get('/account').status).to eq(200)
+    settings_page = client.get('/settings')
+    expect(settings_page.body).to include('href="/account"', 'href="/api-keys"')
+    [[settings_page, '/settings'], [client.get('/account'), '/settings'],
+     [client.get('/api-keys'), '/settings'], [client.get('/api-docs'), '/api-docs']].each do |page, active_href|
+      expect(page.status).to eq(200)
+      expect(page.body.scan(/class="menu-item active" href="([^"]+)"/).flatten).to eq([active_href, active_href])
+    end
 
     api_paths = [
       '/api/stats', '/api/tools/public-ip?service=invalid',

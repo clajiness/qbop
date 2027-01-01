@@ -103,3 +103,13 @@
   <% end %>
 </details>
 <% end %>
+<hr>
+
+<h4><em>account</em></h4>
+<blockquote>
+  <% if web_auth_enabled? %>
+  <a href="/account">manage email and password</a>
+  <br>
+  <% end %>
+  <a href="/api-keys">create and manage api keys</a>
+</blockquote>

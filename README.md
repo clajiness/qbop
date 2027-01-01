@@ -288,7 +288,7 @@ Browser sign-in and API keys are configured separately. Local login is enabled b
 
 ### Local authentication
 
-An instance without an administrator redirects browser requests to `/setup`. Create the single administrator there, then use `/login` to sign in and `/account` to manage email and password.
+An instance without an administrator redirects browser requests to `/setup`. Create the single administrator there, then use `/login` to sign in. Under **settings → account**, follow **manage email and password** to `/account`.
 
 Set `WEB_AUTH_ENABLED=false` only when another trusted access layer protects the UI. This disables `/setup` and `/account`. [API keys](#api-keys) are still required.
 
@@ -335,7 +335,7 @@ Every API endpoint, including `/api/health`, requires a Bearer API key even with
 | `wireguard` | WireGuard target discovery, configuration import and public-key derivation |
 | `both` | Read and WireGuard access |
 
-In **about**, follow **create and manage api keys** to `/api-keys`. Create a named key, select its scope, and copy the full `qbop_...` value when it appears. Send it as `Authorization: Bearer qbop_...`. When rotating, verify the replacement before revoking the previous key. Protect `/api-keys` with your external access layer if browser authentication is disabled.
+Under **settings → account**, follow **create and manage api keys** to `/api-keys`. Create a named key, select its scope, and copy the full `qbop_...` value when it appears. Send it as `Authorization: Bearer qbop_...`. When rotating, verify the replacement before revoking the previous key. Protect `/api-keys` with your external access layer if browser authentication is disabled.
 
 Existing keys migrate to `both` and retain their tokens. To narrow access, rotate to a scoped key. Older versions of qbop do not enforce scopes.
 
