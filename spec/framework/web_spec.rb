@@ -541,8 +541,8 @@ RSpec.describe Framework::Web do # rubocop:disable Metrics/BlockLength
     overview, details = response.body.split('<details class="about-technical-details">')
     headings = overview.scan(%r{<h4><em>(.*?)</em></h4>}).flatten
 
-    expect(headings).to eq(['app version', 'image', 'app uptime', 'github repo', 'account'])
-    expect(overview).to include('href="/api-keys"')
+    expect(headings).to eq(['app version', 'image', 'app uptime', 'github repo'])
+    expect(response.body).not_to include('href="/account"', 'href="/api-keys"')
     expect(details).to match(%r{\A\s*<summary>technical details</summary>})
     expect(details.scan(%r{<h4><em>(.*?)</em></h4>}).flatten)
       .to eq(['schema version', 'ruby version', 'configuration', 'ruby gemfile'])
